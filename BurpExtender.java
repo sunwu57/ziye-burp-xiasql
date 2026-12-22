@@ -175,6 +175,12 @@ public class BurpExtender implements BurpExtension {
                     "SybSQLException";
     private static final String DIY_PAYLOAD_FILE = "xia_SQL_diy_payload.ini";
     private static final String DEFAULT_DIY_PAYLOAD = "%df' and sleep(3)%23\n'and '1'='1";
+    private static final int MAX_JSON_DEPTH = 64;
+    private static final int MAX_URL_DECODE_DEPTH = 8;
+    private static final Pattern JSON_NUMBER_PATTERN =
+            Pattern.compile("-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?");
+    private static final Pattern XML_LEAF_PATTERN =
+            Pattern.compile("<(\\w+)(?:\\s+[^>]*)?>([^<]*)</\\1>", Pattern.CASE_INSENSITIVE);
 
     private String diyErrorText = DEFAULT_ERROR_PATTERNS;
     private volatile List<Pattern> compiledErrorPatterns = Collections.emptyList();
@@ -598,7 +604,7 @@ public class BurpExtender implements BurpExtension {
 
             // 构建 MD5 去重 key
             for (ScanTarget target : targets) {
-                if (target.isHeaderTarget || target.isPathTarget || target.isXmlTarget || target.isJsonArrayTarget || target.isJsonDeepTarget || target.paramType == HttpParameterType.URL || target.paramType == HttpParameterType.BODY ||
+                if (target.isHeaderTarget || target.isPathTarget || target.isXmlTarget || target.isJsonPathTarget || target.isEncodedXmlTarget || target.paramType == HttpParameterType.URL || target.paramType == HttpParameterType.BODY ||
                         target.paramType == HttpParameterType.JSON || target.paramType == HttpParameterType.MULTIPART_ATTRIBUTE) {
                     isAdd = 1;
                     requestBase += "+" + target.name;
@@ -642,7 +648,7 @@ public class BurpExtender implements BurpExtension {
             boolean anyVulnFound = false;
 
             for (ScanTarget target : targets) {
-                boolean valid = target.isHeaderTarget || target.isPathTarget || target.isXmlTarget || target.isJsonArrayTarget || target.isJsonDeepTarget || target.paramType == HttpParameterType.URL ||
+                boolean valid = target.isHeaderTarget || target.isPathTarget || target.isXmlTarget || target.isJsonPathTarget || target.isEncodedXmlTarget || target.paramType == HttpParameterType.URL ||
                         target.paramType == HttpParameterType.BODY || target.paramType == HttpParameterType.JSON || target.paramType == HttpParameterType.MULTIPART_ATTRIBUTE;
                 if (!valid) continue;
 
@@ -726,7 +732,7 @@ public class BurpExtender implements BurpExtension {
 
                     boolean cond1 = Math.abs(len2 - len4) <= 5; // 偶数引号长度相近
                     boolean cond2 = Math.abs(len1 - len3) <= 5; // 奇数引号长度相近
-                    boolean cond3 = Math.abs(len1 - len2) >= 4;  // 奇偶引号长度差异明显
+                    boolean cond3 = Math.abs(len1 - len2) > 5;  // 奇偶引号长度差异明显
 
                     quoteVuln = cond1 && cond2 && cond3;
                     stopAfterCurrentRule = quoteVuln;
@@ -801,7 +807,7 @@ public class BurpExtender implements BurpExtension {
                         stopAfterCurrentRule = true;
                     }
 
-                    // 逗号拼接检测：,0 / ,XXXXXX / ,1 / ,2（Jaccard 相似度）
+                    // 逗号拼接检测：,0 / ,XXXXXX / ,1 / ,2 / ,(1) / ,(2) / 括号减法表达式（Jaccard 相似度）
                     commaVuln = false;
                     if (!stopAfterCurrentRule) {
                         String baseBody = resp.bodyToString();
@@ -865,6 +871,7 @@ public class BurpExtender implements BurpExtension {
                                     boolean poc3OrPoc4Hit = false;
                                     String parenCompareBody = null;
                                     String parenPayloadSuffix = null;
+                                    String valueOneBody = null;
 
                                     {
                                         String poc3Value = value + ",1";
@@ -895,6 +902,7 @@ public class BurpExtender implements BurpExtension {
                                                     key, simBasePoc3, simPoc1Poc3, poc3Hit));
                                             if (poc3Hit) {
                                                 poc3OrPoc4Hit = true;
+                                                valueOneBody = poc3Body;
                                                 parenCompareBody = poc3Body;
                                                 parenPayloadSuffix = ",(1)";
                                             }
@@ -957,15 +965,104 @@ public class BurpExtender implements BurpExtension {
                                         commaEntries.add(parenEntry);
 
                                         double simParen = 0.0;
+                                        boolean parenHit = false;
                                         if (parenOk) {
                                             simParen = jaccardSimilarity(parenCompareBody, parenResp.bodyToString());
+                                            parenHit = simParen > 0.90;
                                         }
                                         appendLog(String.format("  逗号测试 [%s] paren=%s sim(paren,compare)=%.4f result=%s",
-                                                key, parenValue, simParen, simParen > 0.90));
-                                        poc3OrPoc4Hit = simParen > 0.90;
-                                    }
+                                                key, parenValue, simParen, parenHit));
 
-                                    commaVuln = poc3OrPoc4Hit;
+                                        if (parenHit && ",(1)".equals(parenPayloadSuffix)) {
+                                            String sub21Value = value + ",(2-1)";
+                                            HttpRequest sub21Req = buildMutatedRequest(req, target, sub21Value);
+                                            long tSub21 = System.currentTimeMillis();
+                                            HttpRequestResponse sub21Result = sendRequestWithInterval(sub21Req);
+                                            long costSub21 = System.currentTimeMillis() - tSub21;
+                                            sentRequests++;
+                                            if (costSub21 > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
+                                            HttpResponse sub21Resp = sub21Result.response();
+                                            boolean sub21Ok = (sub21Resp != null && sub21Resp.statusCode() >= 200 && sub21Resp.statusCode() < 300);
+                                            if (sub21Ok && costSub21 < quickBaselineCost) quickBaselineCost = costSub21;
+
+                                            int codeSub21 = sub21Ok ? sub21Resp.statusCode() : 0;
+                                            HttpRequestResponse sub21Display = buildDisplayMessage(sub21Req, sub21Result);
+                                            LogEntry sub21Entry = addDetailEntry(new LogEntry(count.get(), toolFlag, sub21Display,
+                                                    sub21Req.url().toString(),
+                                                    key, sub21Value, "", requestMd5, (int) costSub21, "end", codeSub21, false));
+                                            paramEntries.add(sub21Entry);
+                                            commaEntries.add(sub21Entry);
+
+                                            double simSub21 = 0.0;
+                                            boolean sub21Hit = false;
+                                            if (sub21Ok) {
+                                                simSub21 = jaccardSimilarity(valueOneBody, sub21Resp.bodyToString());
+                                                sub21Hit = simSub21 > 0.90;
+                                            }
+                                            appendLog(String.format("  逗号测试 [%s] sub=%s sim(value,1,sub)=%.4f result=%s",
+                                                    key, sub21Value, simSub21, sub21Hit));
+
+                                            if (sub21Hit) {
+                                                String sub11Value = value + ",(1-1)";
+                                                HttpRequest sub11Req = buildMutatedRequest(req, target, sub11Value);
+                                                long tSub11 = System.currentTimeMillis();
+                                                HttpRequestResponse sub11Result = sendRequestWithInterval(sub11Req);
+                                                long costSub11 = System.currentTimeMillis() - tSub11;
+                                                sentRequests++;
+                                                if (costSub11 > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
+                                                HttpResponse sub11Resp = sub11Result.response();
+                                                boolean sub11Ok = (sub11Resp != null && sub11Resp.statusCode() >= 200 && sub11Resp.statusCode() < 300);
+                                                if (sub11Ok && costSub11 < quickBaselineCost) quickBaselineCost = costSub11;
+
+                                                int codeSub11 = sub11Ok ? sub11Resp.statusCode() : 0;
+                                                HttpRequestResponse sub11Display = buildDisplayMessage(sub11Req, sub11Result);
+                                                LogEntry sub11Entry = addDetailEntry(new LogEntry(count.get(), toolFlag, sub11Display,
+                                                        sub11Req.url().toString(),
+                                                        key, sub11Value, "", requestMd5, (int) costSub11, "end", codeSub11, false));
+                                                paramEntries.add(sub11Entry);
+                                                commaEntries.add(sub11Entry);
+
+                                                double simSub11 = 0.0;
+                                                boolean sub11Hit = false;
+                                                if (sub11Ok) {
+                                                    simSub11 = jaccardSimilarity(poc1Body, sub11Resp.bodyToString());
+                                                    sub11Hit = simSub11 > 0.90;
+                                                }
+                                                appendLog(String.format("  逗号测试 [%s] sub=%s sim(value,0,sub)=%.4f result=%s",
+                                                        key, sub11Value, simSub11, sub11Hit));
+                                                commaVuln = sub11Hit;
+                                            }
+                                        } else if (parenHit && ",(2)".equals(parenPayloadSuffix)) {
+                                            String sub31Value = value + ",(3-1)";
+                                            HttpRequest sub31Req = buildMutatedRequest(req, target, sub31Value);
+                                            long tSub31 = System.currentTimeMillis();
+                                            HttpRequestResponse sub31Result = sendRequestWithInterval(sub31Req);
+                                            long costSub31 = System.currentTimeMillis() - tSub31;
+                                            sentRequests++;
+                                            if (costSub31 > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
+                                            HttpResponse sub31Resp = sub31Result.response();
+                                            boolean sub31Ok = (sub31Resp != null && sub31Resp.statusCode() >= 200 && sub31Resp.statusCode() < 300);
+                                            if (sub31Ok && costSub31 < quickBaselineCost) quickBaselineCost = costSub31;
+
+                                            int codeSub31 = sub31Ok ? sub31Resp.statusCode() : 0;
+                                            HttpRequestResponse sub31Display = buildDisplayMessage(sub31Req, sub31Result);
+                                            LogEntry sub31Entry = addDetailEntry(new LogEntry(count.get(), toolFlag, sub31Display,
+                                                    sub31Req.url().toString(),
+                                                    key, sub31Value, "", requestMd5, (int) costSub31, "end", codeSub31, false));
+                                            paramEntries.add(sub31Entry);
+                                            commaEntries.add(sub31Entry);
+
+                                            double simSub31 = 0.0;
+                                            boolean sub31Hit = false;
+                                            if (sub31Ok) {
+                                                simSub31 = jaccardSimilarity(poc1Body, sub31Resp.bodyToString());
+                                                sub31Hit = simSub31 > 0.90;
+                                            }
+                                            appendLog(String.format("  逗号测试 [%s] sub=%s sim(value,0,sub)=%.4f result=%s",
+                                                    key, sub31Value, simSub31, sub31Hit));
+                                            commaVuln = sub31Hit;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1417,8 +1514,8 @@ public class BurpExtender implements BurpExtension {
                     appendLog("【数字型注入】参数:" + key + " 触发 value-0-0-0/value-abc 相似度规则");
                 }
                 if (commaVuln) {
-                    triggeredSigns.add("✔ order注入");
-                    appendLog("【order注入】参数:" + key + " 触发逗号四步 Jaccard 规则");
+                triggeredSigns.add("✔ order注入");
+                appendLog("【order注入】参数:" + key + " 触发逗号表达式 Jaccard 规则");
                 }
                 if (fuzzyVuln) {
                     triggeredSigns.add("✔ 模糊查询注入");
@@ -1716,37 +1813,27 @@ public class BurpExtender implements BurpExtension {
         if (target.isPathTarget) {
             return updatePathValue(req, target.pathIndex, newValue);
         }
-        if (target.isJsonArrayTarget) {
-            HttpRequest arrReq = buildJsonArrayRequest(req, target.jsonArrayIndex, newValue);
-            if (arrReq != req) return normalizeBodyFraming(arrReq);
+        if (target.isJsonPathTarget) {
+            HttpRequest jsonReq = buildJsonPathRequest(req, target.jsonValueStart, target.jsonValueEnd, newValue);
+            if (jsonReq != req) return normalizeBodyFraming(jsonReq);
             return req;
         }
-        if (target.isJsonDeepTarget) {
-            HttpRequest deepReq = buildJsonDeepRequest(req, target.jsonDeepIndex, newValue);
-            if (deepReq != req) return normalizeBodyFraming(deepReq);
+        if (target.isEncodedXmlTarget) {
+            HttpRequest xmlReq = buildEncodedXmlRequest(req, target, newValue);
+            if (xmlReq != req) return normalizeBodyFraming(xmlReq);
             return req;
         }
-
         HttpParameterType type = target.paramType;
         if (type == HttpParameterType.URL) {
             HttpRequest urlReq = buildUrlParamRequest(req, target.name, newValue);
             if (urlReq != req) return urlReq;
         }
-        boolean jsonLike = (type == HttpParameterType.JSON || isJsonBody(req));
         boolean xmlLike = isXmlBody(req);
 
-        if (jsonLike && isChunkedTransfer(req)) {
-            return req;
-        }
         if (xmlLike && isChunkedTransfer(req)) {
             return req;
         }
 
-        if (jsonLike) {
-            HttpRequest jsonReq = buildJsonRequest(req, target.name, newValue);
-            if (jsonReq != req) return normalizeBodyFraming(jsonReq);
-            return req;
-        }
         if (xmlLike) {
             HttpRequest xmlReq = buildXmlRequest(req, target.name, newValue);
             if (xmlReq != req) return normalizeBodyFraming(xmlReq);
@@ -1920,102 +2007,32 @@ public class BurpExtender implements BurpExtension {
     private List<ScanTarget> buildScanTargets(HttpRequest req) {
         List<ScanTarget> targets = new ArrayList<>();
         String hostScope = extractHost(req.url().toString());
+        String requestBody = req.bodyToString();
+        boolean jsonBody = isJsonBody(req);
         for (ParsedHttpParameter para : req.parameters()) {
             HttpParameterType type = para.type();
-            if (type == HttpParameterType.URL || type == HttpParameterType.BODY || type == HttpParameterType.JSON || type == HttpParameterType.MULTIPART_ATTRIBUTE) {
-                targets.add(ScanTarget.parameterTarget(para));
-                if (type == HttpParameterType.JSON) {
-                    addNestedJsonTargets(para.name(), para.value(), targets);
+            if (jsonBody && (type == HttpParameterType.JSON || type == HttpParameterType.BODY)) {
+                continue;
+            }
+            if (type == HttpParameterType.BODY) {
+                List<ScanTarget> embeddedXmlTargets = buildEncodedXmlTargets(requestBody, para.name());
+                if (!embeddedXmlTargets.isEmpty()) {
+                    targets.addAll(embeddedXmlTargets);
+                    continue;
                 }
+            }
+            if (type == HttpParameterType.URL || type == HttpParameterType.BODY || type == HttpParameterType.MULTIPART_ATTRIBUTE) {
+                targets.add(ScanTarget.parameterTarget(para));
             }
         }
 
         if (isXmlBody(req)) {
-            String body = req.bodyToString();
-            Pattern xmlLeafPattern = Pattern.compile("<(\\w+)(?:\\s+[^>]*)?>([^<]*)</\\1>", Pattern.CASE_INSENSITIVE);
-            Matcher matcher = xmlLeafPattern.matcher(body);
+            Matcher matcher = XML_LEAF_PATTERN.matcher(requestBody);
             while (matcher.find()) {
                 targets.add(ScanTarget.xmlTarget(matcher.group(1), matcher.group(2).trim()));
             }
-        } else if (isJsonBody(req) && req.bodyToString().trim().startsWith("[")) {
-            String body = req.bodyToString();
-            Pattern arrayPattern = Pattern.compile("\"((?:[^\"\\\\]|\\\\.)*)\"");
-            Matcher matcher = arrayPattern.matcher(body);
-            int index = 0;
-            while (matcher.find()) {
-                String arrVal = matcher.group(1);
-                targets.add(ScanTarget.jsonArrayTarget("[" + index + "]", arrVal, index));
-                index++;
-            }
-        } else if (isJsonBody(req)) {
-            String body = req.bodyToString();
-            int index = 0;
-            int pos = 0;
-            int len = body.length();
-            String lastKeyName = null;
-            while (pos < len) {
-                char c = body.charAt(pos);
-                if (c == '"') {
-                    int end = pos + 1;
-                    while (end < len) {
-                        char ec = body.charAt(end);
-                        if (ec == '\\') { end += 2; continue; }
-                        if (ec == '"') break;
-                        end++;
-                    }
-                    if (end >= len) break;
-                    int after = end + 1;
-                    while (after < len && Character.isWhitespace(body.charAt(after))) after++;
-                    if (after < len && body.charAt(after) == ':') {
-                        lastKeyName = body.substring(pos + 1, end);
-                        pos = after + 1;
-                        continue;
-                    }
-                    if (lastKeyName != null && hasMatchingParam(targets, lastKeyName)) {
-                        lastKeyName = null;
-                        pos = end + 1;
-                        continue;
-                    }
-                    String strVal = body.substring(pos + 1, end);
-                    targets.add(ScanTarget.jsonDeepTarget("$." + index, strVal, index));
-                    index++;
-                    lastKeyName = null;
-                    pos = end + 1;
-                } else if (c == '-' || Character.isDigit(c)) {
-                    int end = pos;
-                    if (body.charAt(end) == '-') end++;
-                    while (end < len && Character.isDigit(body.charAt(end))) end++;
-                    if (end < len && body.charAt(end) == '.') {
-                        end++;
-                        while (end < len && Character.isDigit(body.charAt(end))) end++;
-                    }
-                    int before = pos - 1;
-                    while (before >= 0 && Character.isWhitespace(body.charAt(before))) before--;
-                    if (before >= 0 && (body.charAt(before) == ':' || body.charAt(before) == '[' || body.charAt(before) == ',')) {
-                        if (lastKeyName != null && hasMatchingParam(targets, lastKeyName)) {
-                            lastKeyName = null;
-                            pos = end;
-                            continue;
-                        }
-                        targets.add(ScanTarget.jsonDeepTarget("$." + index, body.substring(pos, end), index));
-                        index++;
-                        lastKeyName = null;
-                    }
-                    pos = end;
-                } else if (c == 't' && body.startsWith("true", pos)) {
-                    pos += 4;
-                    lastKeyName = null;
-                } else if (c == 'f' && body.startsWith("false", pos)) {
-                    pos += 5;
-                    lastKeyName = null;
-                } else if (c == 'n' && body.startsWith("null", pos)) {
-                    pos += 4;
-                    lastKeyName = null;
-                } else {
-                    pos++;
-                    if (c == ',' || c == '}' || c == '{' || c == '[' || c == ']') lastKeyName = null;
-                }
-            }
+        } else if (jsonBody) {
+            addJsonTargets(requestBody, targets);
         }
 
         if (isHeader == 2) {
@@ -2042,155 +2059,233 @@ public class BurpExtender implements BurpExtension {
         return targets;
     }
 
-    private boolean hasMatchingParam(List<ScanTarget> targets, String key) {
-        for (ScanTarget t : targets) {
-            if (t.name.equals(key)) return true;
+    private List<ScanTarget> buildEncodedXmlTargets(String requestBody, String paramName) {
+        List<ScanTarget> targets = new ArrayList<>();
+        String rawValue = findRawFormValue(requestBody, paramName);
+        if (rawValue == null || rawValue.isEmpty()) return targets;
+
+        String decoded = rawValue;
+        for (int depth = 0; depth <= MAX_URL_DECODE_DEPTH; depth++) {
+            if (depth > 0) {
+                String next = urlDecode(decoded);
+                if (next.equals(decoded)) break;
+                decoded = next;
+            }
+            String trimmed = decoded.trim();
+            if (!trimmed.startsWith("<") || !trimmed.endsWith(">")) continue;
+
+            Matcher matcher = XML_LEAF_PATTERN.matcher(decoded);
+            while (matcher.find()) {
+                String tag = matcher.group(1);
+                targets.add(ScanTarget.encodedXmlTarget(paramName + "." + tag, matcher.group(2).trim(),
+                        paramName, tag, depth));
+            }
+            if (!targets.isEmpty()) return targets;
         }
-        return false;
+        return targets;
     }
 
-    private void addNestedJsonTargets(String parentPrefix, String rawValue, List<ScanTarget> targets) {
-        String unescaped = unescapeJson(rawValue);
-        String trimmed = unescaped.trim();
-        if (trimmed.isEmpty()) return;
-        if (trimmed.startsWith("{")) {
-            parseNestedJsonObject(parentPrefix, trimmed, targets, targets.size());
-        } else if (trimmed.startsWith("[")) {
-            parseNestedJsonArray(parentPrefix, trimmed, targets, targets.size());
-        }
+    private void addJsonTargets(String body, List<ScanTarget> targets) {
+        if (body == null) return;
+        int start = skipJsonWhitespace(body, 0);
+        if (start >= body.length()) return;
+
+        List<ScanTarget> parsed = new ArrayList<>();
+        int end = parseJsonValue(body, start, "", parsed, 0);
+        if (end < 0 || skipJsonWhitespace(body, end) != body.length()) return;
+        targets.addAll(parsed);
     }
 
-    private void parseNestedJsonObject(String prefix, String body, List<ScanTarget> targets, int startIndex) {
-        int index = startIndex;
-        int pos = 1;
+    private int parseJsonValue(String body, int pos, String path, List<ScanTarget> targets, int depth) {
+        if (depth > MAX_JSON_DEPTH || pos < 0 || pos >= body.length()) return -1;
+        char c = body.charAt(pos);
+        if (c == '{') return parseJsonObject(body, pos, path, targets, depth);
+        if (c == '[') return parseJsonArray(body, pos, path, targets, depth);
+        if (c == '"') {
+            int end = findJsonStringEnd(body, pos);
+            if (end < 0) return -1;
+            String decoded = decodeJsonString(body, pos + 1, end - 1);
+            targets.add(ScanTarget.jsonPathTarget(path.isEmpty() ? "$" : path, decoded, pos, end));
+            return end;
+        }
+
+        int end = findJsonLiteralEnd(body, pos);
+        if (end < 0) return -1;
+        String raw = body.substring(pos, end);
+        if ("true".equals(raw) || "false".equals(raw) || "null".equals(raw)
+                || JSON_NUMBER_PATTERN.matcher(raw).matches()) {
+            targets.add(ScanTarget.jsonPathTarget(path.isEmpty() ? "$" : path, raw, pos, end));
+            return end;
+        }
+        return -1;
+    }
+
+    private int parseJsonObject(String body, int start, String path, List<ScanTarget> targets, int depth) {
+        if (depth > MAX_JSON_DEPTH) return -1;
+        int len = body.length();
+        int pos = skipJsonWhitespace(body, start + 1);
+        if (pos >= len) return -1;
+        if (body.charAt(pos) == '}') {
+            addEmptyJsonTarget(path, start, pos + 1, targets);
+            return pos + 1;
+        }
+
+        while (pos < len) {
+            if (body.charAt(pos) != '"') return -1;
+            int keyEnd = findJsonStringEnd(body, pos);
+            if (keyEnd < 0) return -1;
+            String key = decodeJsonString(body, pos + 1, keyEnd - 1);
+
+            pos = skipJsonWhitespace(body, keyEnd);
+            if (pos >= len || body.charAt(pos) != ':') return -1;
+            pos = skipJsonWhitespace(body, pos + 1);
+            if (pos >= len) return -1;
+
+            String childPath = path.isEmpty() ? key : path + "." + key;
+            int valueEnd = parseJsonValue(body, pos, childPath, targets, depth + 1);
+            if (valueEnd < 0) return -1;
+
+            pos = skipJsonWhitespace(body, valueEnd);
+            if (pos >= len) return -1;
+            char separator = body.charAt(pos);
+            if (separator == ',') {
+                pos = skipJsonWhitespace(body, pos + 1);
+            } else if (separator == '}') {
+                return pos + 1;
+            } else {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    private int parseJsonArray(String body, int start, String path, List<ScanTarget> targets, int depth) {
+        if (depth > MAX_JSON_DEPTH) return -1;
+        int len = body.length();
+        int pos = skipJsonWhitespace(body, start + 1);
+        if (pos >= len) return -1;
+        if (body.charAt(pos) == ']') {
+            addEmptyJsonTarget(path, start, pos + 1, targets);
+            return pos + 1;
+        }
+
+        int index = 0;
+        while (pos < len) {
+            String childPath = path.isEmpty() ? "[" + index + "]" : path + "[" + index + "]";
+            int valueEnd = parseJsonValue(body, pos, childPath, targets, depth + 1);
+            if (valueEnd < 0) return -1;
+
+            pos = skipJsonWhitespace(body, valueEnd);
+            if (pos >= len) return -1;
+            char separator = body.charAt(pos);
+            if (separator == ',') {
+                pos = skipJsonWhitespace(body, pos + 1);
+                index++;
+            } else if (separator == ']') {
+                return pos + 1;
+            } else {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    private void addEmptyJsonTarget(String path, int start, int end, List<ScanTarget> targets) {
+        targets.add(ScanTarget.jsonPathTarget(path.isEmpty() ? "$" : path, "", start, end));
+    }
+
+    private int findJsonStringEnd(String body, int quotePos) {
+        int i = quotePos + 1;
+        while (i < body.length()) {
+            char c = body.charAt(i);
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == '"') return i + 1;
+            i++;
+        }
+        return -1;
+    }
+
+    private int findJsonLiteralEnd(String body, int pos) {
+        int i = pos;
+        while (i < body.length()) {
+            char c = body.charAt(i);
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == '}' || c == ']') break;
+            i++;
+        }
+        return i > pos ? i : -1;
+    }
+
+    private int skipJsonWhitespace(String body, int pos) {
         int len = body.length();
         while (pos < len) {
             char c = body.charAt(pos);
-            if (c == '"') {
-                int end = pos + 1;
-                while (end < len && body.charAt(end) != '"') end++;
-                if (end >= len) break;
-                String key = body.substring(pos + 1, end);
-                pos = end + 1;
-                while (pos < len && (body.charAt(pos) == ':' || Character.isWhitespace(body.charAt(pos)))) pos++;
-                if (pos >= len) break;
-
-                char valStart = body.charAt(pos);
-                if (valStart == '"') {
-                    int valEnd = pos + 1;
-                    while (valEnd < len && body.charAt(valEnd) != '"') valEnd++;
-                    if (valEnd >= len) break;
-                    String val = body.substring(pos + 1, valEnd);
-                    String compoundKey = prefix + "." + key;
-                    targets.add(ScanTarget.nestedJsonTarget(compoundKey, val));
-                    addNestedJsonTargets(compoundKey, val, targets);
-                    pos = valEnd + 1;
-                } else if (valStart == '{') {
-                    int depth = 1;
-                    pos++;
-                    while (pos < len && depth > 0) {
-                        char ch = body.charAt(pos);
-                        if (ch == '{') depth++;
-                        else if (ch == '}') depth--;
-                        pos++;
-                    }
-                } else if (valStart == '[') {
-                    int depth = 1;
-                    pos++;
-                    while (pos < len && depth > 0) {
-                        char ch = body.charAt(pos);
-                        if (ch == '[') depth++;
-                        else if (ch == ']') depth--;
-                        pos++;
-                    }
-                } else if (valStart == '-' || Character.isDigit(valStart)) {
-                    int valEnd = pos;
-                    if (body.charAt(valEnd) == '-') valEnd++;
-                    while (valEnd < len && Character.isDigit(body.charAt(valEnd))) valEnd++;
-                    if (valEnd < len && body.charAt(valEnd) == '.') {
-                        valEnd++;
-                        while (valEnd < len && Character.isDigit(body.charAt(valEnd))) valEnd++;
-                    }
-                    String val = body.substring(pos, valEnd);
-                    String compoundKey = prefix + "." + key;
-                    targets.add(ScanTarget.nestedJsonTarget(compoundKey, val));
-                    pos = valEnd;
-                } else if (valStart == 't' || valStart == 'f' || valStart == 'n') {
-                    if (body.startsWith("true", pos)) pos += 4;
-                    else if (body.startsWith("false", pos)) pos += 5;
-                    else if (body.startsWith("null", pos)) pos += 4;
-                } else {
-                    pos++;
-                }
-                while (pos < len && (body.charAt(pos) == ',' || Character.isWhitespace(body.charAt(pos)) || body.charAt(pos) == '}')) {
-                    if (body.charAt(pos) == '}') { pos++; break; }
-                    pos++;
-                }
-            } else if (c == '}') {
-                pos++;
-            } else {
-                pos++;
-            }
+            if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+            pos++;
         }
+        return pos;
     }
 
-    private void parseNestedJsonArray(String prefix, String body, List<ScanTarget> targets, int startIndex) {
-        int index = startIndex;
-        int pos = 1;
-        int len = body.length();
-        while (pos < len) {
-            char c = body.charAt(pos);
-            if (c == '"') {
-                int end = pos + 1;
-                while (end < len && body.charAt(end) != '"') end++;
-                if (end >= len) break;
-                String val = body.substring(pos + 1, end);
-                String compoundKey = prefix + "[" + index + "]";
-                targets.add(ScanTarget.nestedJsonTarget(compoundKey, val));
-                addNestedJsonTargets(compoundKey, val, targets);
-                index++;
-                pos = end + 1;
-            } else if (c == '-' || Character.isDigit(c)) {
-                int end = pos;
-                if (body.charAt(end) == '-') end++;
-                while (end < len && Character.isDigit(body.charAt(end))) end++;
-                if (end < len && body.charAt(end) == '.') {
-                    end++;
-                    while (end < len && Character.isDigit(body.charAt(end))) end++;
-                }
-                String val = body.substring(pos, end);
-                String compoundKey = prefix + "[" + index + "]";
-                targets.add(ScanTarget.nestedJsonTarget(compoundKey, val));
-                index++;
-                pos = end;
-            } else if (c == '{') {
-                int depth = 1;
-                pos++;
-                while (pos < len && depth > 0) {
-                    char ch = body.charAt(pos);
-                    if (ch == '{') depth++;
-                    else if (ch == '}') depth--;
-                    pos++;
-                }
-            } else if (c == '[') {
-                int depth = 1;
-                pos++;
-                while (pos < len && depth > 0) {
-                    char ch = body.charAt(pos);
-                    if (ch == '[') depth++;
-                    else if (ch == ']') depth--;
-                    pos++;
-                }
-            } else if (c == ']') {
-                pos++;
-            } else {
-                pos++;
+    private String decodeJsonString(String body, int from, int to) {
+        StringBuilder sb = new StringBuilder(Math.max(0, to - from));
+        int i = from;
+        while (i < to) {
+            char c = body.charAt(i++);
+            if (c != '\\') {
+                sb.append(c);
+                continue;
             }
-            while (pos < len && (body.charAt(pos) == ',' || Character.isWhitespace(body.charAt(pos)) || body.charAt(pos) == ']')) {
-                if (body.charAt(pos) == ']') { pos++; break; }
-                pos++;
+            if (i >= to) {
+                sb.append('\\');
+                break;
+            }
+            char escaped = body.charAt(i++);
+            switch (escaped) {
+                case '"': sb.append('"'); break;
+                case '\\': sb.append('\\'); break;
+                case '/': sb.append('/'); break;
+                case 'b': sb.append('\b'); break;
+                case 'f': sb.append('\f'); break;
+                case 'n': sb.append('\n'); break;
+                case 'r': sb.append('\r'); break;
+                case 't': sb.append('\t'); break;
+                case 'u':
+                    if (i + 4 <= to) {
+                        int value = 0;
+                        boolean valid = true;
+                        for (int j = 0; j < 4; j++) {
+                            int digit = hexDigit(body.charAt(i + j));
+                            if (digit < 0) {
+                                valid = false;
+                                break;
+                            }
+                            value = (value << 4) | digit;
+                        }
+                        if (valid) {
+                            sb.append((char) value);
+                            i += 4;
+                        } else {
+                            sb.append('u');
+                        }
+                    } else {
+                        sb.append('u');
+                    }
+                    break;
+                default:
+                    sb.append(escaped);
+                    break;
             }
         }
+        return sb.toString();
+    }
+
+    private int hexDigit(char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
     }
 
     private List<ScanTarget> buildPathTargets(HttpRequest req, String hostScope) {
@@ -2282,249 +2377,147 @@ public class BurpExtender implements BurpExtension {
         final boolean isHeaderTarget;
         final boolean isPathTarget;
         final boolean isXmlTarget;
-        final boolean isJsonArrayTarget;
-        final boolean isJsonDeepTarget;
+        final boolean isJsonPathTarget;
+        final boolean isEncodedXmlTarget;
         final String name;
         final String value;
         final HttpParameterType paramType;
         final int pathIndex;
-        final int jsonArrayIndex;
-        final int jsonDeepIndex;
+        final int jsonValueStart;
+        final int jsonValueEnd;
+        final String wrapperParam;
+        final String nestedTag;
+        final int wrapperEncodeDepth;
 
-        private ScanTarget(boolean isHeaderTarget, boolean isPathTarget, boolean isXmlTarget, boolean isJsonArrayTarget,
-                           boolean isJsonDeepTarget, String name, String value, HttpParameterType paramType,
-                           int pathIndex, int jsonArrayIndex, int jsonDeepIndex) {
+        private ScanTarget(boolean isHeaderTarget, boolean isPathTarget, boolean isXmlTarget, boolean isJsonPathTarget,
+                           String name, String value, HttpParameterType paramType, int pathIndex,
+                           int jsonValueStart, int jsonValueEnd) {
+            this(isHeaderTarget, isPathTarget, isXmlTarget, isJsonPathTarget, name, value, paramType, pathIndex,
+                    jsonValueStart, jsonValueEnd, false, null, null, 0);
+        }
+
+        private ScanTarget(boolean isHeaderTarget, boolean isPathTarget, boolean isXmlTarget, boolean isJsonPathTarget,
+                           String name, String value, HttpParameterType paramType, int pathIndex,
+                           int jsonValueStart, int jsonValueEnd, boolean isEncodedXmlTarget,
+                           String wrapperParam, String nestedTag, int wrapperEncodeDepth) {
             this.isHeaderTarget = isHeaderTarget;
             this.isPathTarget = isPathTarget;
             this.isXmlTarget = isXmlTarget;
-            this.isJsonArrayTarget = isJsonArrayTarget;
-            this.isJsonDeepTarget = isJsonDeepTarget;
+            this.isJsonPathTarget = isJsonPathTarget;
+            this.isEncodedXmlTarget = isEncodedXmlTarget;
             this.name = name;
             this.value = value;
             this.paramType = paramType;
             this.pathIndex = pathIndex;
-            this.jsonArrayIndex = jsonArrayIndex;
-            this.jsonDeepIndex = jsonDeepIndex;
+            this.jsonValueStart = jsonValueStart;
+            this.jsonValueEnd = jsonValueEnd;
+            this.wrapperParam = wrapperParam;
+            this.nestedTag = nestedTag;
+            this.wrapperEncodeDepth = wrapperEncodeDepth;
         }
 
         static ScanTarget parameterTarget(ParsedHttpParameter para) {
-            return new ScanTarget(false, false, false, false, false, para.name(), para.value(), para.type(), -1, -1, -1);
+            return new ScanTarget(false, false, false, false, para.name(), para.value(), para.type(),
+                    -1, -1, -1);
         }
 
         static ScanTarget headerTarget(String name, String value) {
-            return new ScanTarget(true, false, false, false, false, name, value, null, -1, -1, -1);
+            return new ScanTarget(true, false, false, false, name, value, null, -1, -1, -1);
         }
 
         static ScanTarget pathTarget(String name, String value, int pathIndex) {
-            return new ScanTarget(false, true, false, false, false, name, value, null, pathIndex, -1, -1);
+            return new ScanTarget(false, true, false, false, name, value, null, pathIndex, -1, -1);
         }
 
         static ScanTarget xmlTarget(String name, String value) {
-            return new ScanTarget(false, false, true, false, false, name, value, null, -1, -1, -1);
+            return new ScanTarget(false, false, true, false, name, value, null, -1, -1, -1);
         }
 
-        static ScanTarget jsonArrayTarget(String name, String value, int index) {
-            return new ScanTarget(false, false, false, true, false, name, value, null, -1, index, -1);
+        static ScanTarget jsonPathTarget(String name, String value, int valueStart, int valueEnd) {
+            return new ScanTarget(false, false, false, true, name, value, null, -1, valueStart, valueEnd);
         }
 
-        static ScanTarget jsonDeepTarget(String name, String value, int index) {
-            return new ScanTarget(false, false, false, false, true, name, value, null, -1, -1, index);
-        }
-
-        static ScanTarget nestedJsonTarget(String name, String value) {
-            return new ScanTarget(false, false, false, false, false, name, value, HttpParameterType.BODY, -1, -1, -1);
+        static ScanTarget encodedXmlTarget(String name, String value, String wrapperParam, String nestedTag,
+                                           int wrapperEncodeDepth) {
+            return new ScanTarget(false, false, false, false, name, value, null, -1, -1, -1,
+                    true, wrapperParam, nestedTag, wrapperEncodeDepth);
         }
     }
 
-    private HttpRequest buildJsonRequest(HttpRequest req, String fieldName, String newValue) {
+    private HttpRequest buildJsonPathRequest(HttpRequest req, int valueStart, int valueEnd, String newValue) {
         String body = req.bodyToString();
-
-        int firstDot = fieldName.indexOf('.');
-        if (firstDot > 0 && firstDot < fieldName.length() - 1) {
-            String parentKey = fieldName.substring(0, firstDot);
-            String childKey  = fieldName.substring(firstDot + 1);
-            return buildNestedJsonFieldRequest(req, parentKey, childKey, newValue);
-        }
-
-        String key = Pattern.quote(fieldName);
-        String escaped = escapeJson(unescapeJson(newValue));
-
-        Pattern quotedValue = Pattern.compile("(\\\"" + key + "\\\"\\s*:\\s*\\\")((?:\\\\.|[^\\\"\\\\])*)(\\\")");
-        Matcher quotedMatcher = quotedValue.matcher(body);
-        if (quotedMatcher.find()) {
-            String replacement = quotedMatcher.group(1) + Matcher.quoteReplacement(escaped) + quotedMatcher.group(3);
-            return req.withBody(quotedMatcher.replaceFirst(Matcher.quoteReplacement(replacement)));
-        }
-
-        Pattern primitiveValue = Pattern.compile("(\\\"" + key + "\\\"\\s*:\\s*)(-?\\d+(?:\\.\\d+)?|true|false|null)");
-        Matcher primitiveMatcher = primitiveValue.matcher(body);
-        if (primitiveMatcher.find()) {
-            String replacement = primitiveMatcher.group(1) + "\"" + Matcher.quoteReplacement(escaped) + "\"";
-            return req.withBody(primitiveMatcher.replaceFirst(Matcher.quoteReplacement(replacement)));
-        }
-        return req;
+        if (valueStart < 0 || valueEnd < valueStart || valueEnd > body.length()) return req;
+        String literal = "\"" + escapeJson(newValue) + "\"";
+        return req.withBody(body.substring(0, valueStart) + literal + body.substring(valueEnd));
     }
 
-    private HttpRequest buildNestedJsonFieldRequest(HttpRequest req, String parentKey, String childKey, String newValue) {
-        String body = req.bodyToString();
-        String quotedParentKey = Pattern.quote(parentKey);
-        String escapedNewValue = escapeJson(unescapeJson(newValue));
-        String quotedChildKey = Pattern.quote(childKey);
-
-        // Case 1: String parent → "parentKey":"<escaped inner JSON>"
-        Pattern strPattern = Pattern.compile("(\\\"" + quotedParentKey + "\\\"\\s*:\\s*\\\")((?:\\\\.|[^\\\"\\\\])*)(\\\")");
-        Matcher strMatcher = strPattern.matcher(body);
-        if (strMatcher.find()) {
-            String prefix = strMatcher.group(1);
-            String escapedInner = strMatcher.group(2);
-            String suffix = strMatcher.group(3);
-            String innerJson = unescapeJson(escapedInner);
-            String modified = replaceJsonChildValue(innerJson, childKey, escapedNewValue);
-            if (modified != null && !modified.equals(innerJson)) {
-                String escapedModified = escapeJson(modified);
-                String modifiedBody = strMatcher.replaceFirst(
-                        Matcher.quoteReplacement(prefix + escapedModified + suffix));
-                return req.withBody(modifiedBody);
-            }
-            return req;
-        }
-
-        // Case 2: Object parent → "parentKey":{...}
-        Pattern objPattern = Pattern.compile("(\\\"" + quotedParentKey + "\\\"\\s*:\\s*)(\\{)");
-        Matcher objMatcher = objPattern.matcher(body);
-        if (objMatcher.find()) {
-            int braceStart = objMatcher.start(2);
-            int braceEnd = findMatchingBrace(body, braceStart);
-            if (braceEnd >= 0) {
-                String inner = body.substring(braceStart + 1, braceEnd);
-                String modified = replaceJsonChildValue(inner, childKey, escapedNewValue);
-                if (modified != null && !modified.equals(inner)) {
-                    String modifiedBody = body.substring(0, braceStart + 1) + modified + body.substring(braceEnd);
-                    return req.withBody(modifiedBody);
-                }
-            }
-        }
-
-        return req;
-    }
-
-    private int findMatchingBrace(String body, int openPos) {
-        int depth = 0;
-        int len = body.length();
-        for (int i = openPos; i < len; i++) {
-            char c = body.charAt(i);
-            if (c == '{') depth++;
-            else if (c == '}') {
-                depth--;
-                if (depth == 0) return i;
-            }
-        }
-        return -1;
-    }
-
-    private String replaceJsonChildValue(String json, String childKey, String escapedNewValue) {
-        String quotedChildKey = Pattern.quote(childKey);
-        Pattern strPattern = Pattern.compile("(\\\"" + quotedChildKey + "\\\"\\s*:\\s*\\\")([^\\\"]*)(\\\")");
-        Matcher m = strPattern.matcher(json);
-        if (m.find()) {
-            return m.replaceFirst(Matcher.quoteReplacement(m.group(1) + escapedNewValue + m.group(3)));
-        }
-        Pattern numPattern = Pattern.compile("(\\\"" + quotedChildKey + "\\\"\\s*:\\s*)(-?\\d+(?:\\.\\d+)?|true|false|null)");
-        Matcher nm = numPattern.matcher(json);
-        if (nm.find()) {
-            return nm.replaceFirst(Matcher.quoteReplacement(nm.group(1) + "\"" + escapedNewValue + "\""));
+    private String findRawFormValue(String body, String paramName) {
+        if (body == null || paramName == null) return null;
+        for (String pair : body.split("&", -1)) {
+            int eq = pair.indexOf('=');
+            String rawName = eq >= 0 ? pair.substring(0, eq) : pair;
+            if (!paramName.equals(urlDecode(rawName))) continue;
+            return eq >= 0 ? pair.substring(eq + 1) : "";
         }
         return null;
     }
 
-    private HttpRequest buildJsonArrayRequest(HttpRequest req, int index, String newValue) {
-        String body = req.bodyToString();
-        Pattern valuePattern = Pattern.compile("\"((?:[^\"\\\\]|\\\\.)*)\"");
-        Matcher matcher = valuePattern.matcher(body);
-        int count = 0;
-        StringBuffer sb = new StringBuffer();
-        while (matcher.find()) {
-            if (count == index) {
-                String replacement = "\"" + escapeJson(unescapeJson(newValue)) + "\"";
-                matcher.appendReplacement(sb, replacement);
-                matcher.appendTail(sb);
-                return req.withBody(sb.toString());
-            }
-            count++;
+    private String replaceRawFormValue(String body, String paramName, String newRawValue) {
+        if (body == null || paramName == null) return body;
+        String[] pairs = body.split("&", -1);
+        boolean replaced = false;
+        for (int i = 0; i < pairs.length; i++) {
+            String pair = pairs[i];
+            int eq = pair.indexOf('=');
+            String rawName = eq >= 0 ? pair.substring(0, eq) : pair;
+            if (!paramName.equals(urlDecode(rawName))) continue;
+            pairs[i] = (eq >= 0 ? pair.substring(0, eq + 1) : rawName + "=") + newRawValue;
+            replaced = true;
+            break;
         }
-        return req;
+        return replaced ? String.join("&", pairs) : body;
     }
 
-    private HttpRequest buildJsonDeepRequest(HttpRequest req, int targetIndex, String newValue) {
-        String body = req.bodyToString();
-        String escaped = escapeJson(unescapeJson(newValue));
-        int index = 0;
-        int pos = 0;
-        int len = body.length();
-        while (pos < len) {
-            char c = body.charAt(pos);
-            if (c == '"') {
-                int end = pos + 1;
-                while (end < len) {
-                    char ec = body.charAt(end);
-                    if (ec == '\\') { end += 2; continue; }
-                    if (ec == '"') break;
-                    end++;
-                }
-                if (end >= len) break;
-                int after = end + 1;
-                while (after < len && Character.isWhitespace(body.charAt(after))) after++;
-                if (after < len && body.charAt(after) == ':') {
-                    pos = after + 1;
-                    continue;
-                }
-                if (index == targetIndex) {
-                    return req.withBody(body.substring(0, pos) + "\"" + escaped + "\"" + body.substring(end + 1));
-                }
-                index++;
-                pos = end + 1;
-            } else if (c == '-' || Character.isDigit(c)) {
-                int end = pos;
-                if (body.charAt(end) == '-') end++;
-                while (end < len && Character.isDigit(body.charAt(end))) end++;
-                if (end < len && body.charAt(end) == '.') {
-                    end++;
-                    while (end < len && Character.isDigit(body.charAt(end))) end++;
-                }
-                int before = pos - 1;
-                while (before >= 0 && Character.isWhitespace(body.charAt(before))) before--;
-                if (before >= 0 && (body.charAt(before) == ':' || body.charAt(before) == '[' || body.charAt(before) == ',')) {
-                    if (index == targetIndex) {
-                        return req.withBody(body.substring(0, pos) + "\"" + escaped + "\"" + body.substring(end));
-                    }
-                    index++;
-                }
-                pos = end;
-            } else if (c == 't' && body.startsWith("true", pos)) {
-                pos += 4;
-            } else if (c == 'f' && body.startsWith("false", pos)) {
-                pos += 5;
-            } else if (c == 'n' && body.startsWith("null", pos)) {
-                pos += 4;
-            } else {
-                pos++;
-            }
-        }
-        return req;
-    }
-
-    private HttpRequest buildXmlRequest(HttpRequest req, String fieldName, String newValue) {
-        String body = req.bodyToString();
+    private String buildXmlText(String xml, String fieldName, String newValue) {
+        if (xml == null || fieldName == null) return null;
         String tag = Pattern.quote(fieldName);
         Pattern element = Pattern.compile("(<\\s*" + tag + "\\s*>)([\\s\\S]*?)(<\\s*/\\s*" + tag + "\\s*>)", Pattern.CASE_INSENSITIVE);
-        Matcher matcher = element.matcher(body);
+        Matcher matcher = element.matcher(xml);
         if (matcher.find()) {
             String replacement = matcher.group(1)
                     + Matcher.quoteReplacement(escapeXml(newValue))
                     + matcher.group(3);
-            return req.withBody(matcher.replaceFirst(Matcher.quoteReplacement(replacement)));
+            return matcher.replaceFirst(Matcher.quoteReplacement(replacement));
         }
-        return req;
+        return null;
+    }
+
+    private HttpRequest buildXmlRequest(HttpRequest req, String fieldName, String newValue) {
+        String updated = buildXmlText(req.bodyToString(), fieldName, newValue);
+        return updated == null ? req : req.withBody(updated);
+    }
+
+    private HttpRequest buildEncodedXmlRequest(HttpRequest req, ScanTarget target, String newValue) {
+        String body = req.bodyToString();
+        String rawValue = findRawFormValue(body, target.wrapperParam);
+        if (rawValue == null) return req;
+
+        String decoded = rawValue;
+        for (int i = 0; i < target.wrapperEncodeDepth; i++) {
+            String next = urlDecode(decoded);
+            if (next.equals(decoded)) return req;
+            decoded = next;
+        }
+
+        String mutated = buildXmlText(decoded, target.nestedTag, newValue);
+        if (mutated == null) return req;
+
+        String encoded = mutated;
+        for (int i = 0; i < target.wrapperEncodeDepth; i++) {
+            encoded = urlEncodeQueryValue(encoded);
+        }
+        String updated = replaceRawFormValue(body, target.wrapperParam, encoded);
+        return updated.equals(body) ? req : req.withBody(updated);
     }
 
     private boolean isJsonBody(HttpRequest req) {
@@ -2591,34 +2584,25 @@ public class BurpExtender implements BurpExtension {
     }
 
     private String escapeJson(String value) {
-        return value
-                .replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t");
-    }
-
-    private String unescapeJson(String value) {
-        StringBuilder sb = new StringBuilder();
-        int i = 0;
-        int len = value.length();
-        while (i < len) {
+        if (value == null) return "";
+        StringBuilder sb = new StringBuilder(value.length() + 16);
+        for (int i = 0; i < value.length(); i++) {
             char c = value.charAt(i);
-            if (c == '\\' && i + 1 < len) {
-                char next = value.charAt(i + 1);
-                switch (next) {
-                    case '"': sb.append('"'); i += 2; break;
-                    case '\\': sb.append('\\'); i += 2; break;
-                    case '/': sb.append('/'); i += 2; break;
-                    case 'n': sb.append('\n'); i += 2; break;
-                    case 'r': sb.append('\r'); i += 2; break;
-                    case 't': sb.append('\t'); i += 2; break;
-                    default: sb.append(c); i++; break;
-                }
-            } else {
-                sb.append(c);
-                i++;
+            switch (c) {
+                case '\\': sb.append("\\\\"); break;
+                case '"': sb.append("\\\""); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                    break;
             }
         }
         return sb.toString();
