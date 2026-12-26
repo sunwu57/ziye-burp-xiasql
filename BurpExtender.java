@@ -52,6 +52,7 @@ import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.core.ToolType;
 import burp.api.montoya.http.Http;
+import burp.api.montoya.http.HttpMode;
 import burp.api.montoya.http.handler.HttpHandler;
 import burp.api.montoya.http.handler.HttpRequestToBeSent;
 import burp.api.montoya.http.handler.HttpResponseReceived;
@@ -209,7 +210,7 @@ public class BurpExtender implements BurpExtension {
 
         stdout.println("hello xia sql!");
         stdout.println("你好 欢迎使用 瞎注-子夜!");
-        stdout.println("version:1.0");
+        stdout.println("version:2.9.4");
         api.extension().setName("xiaSQL-ziye");
         refreshCompiledErrorPatterns();
 
@@ -604,7 +605,7 @@ public class BurpExtender implements BurpExtension {
 
             // 构建 MD5 去重 key
             for (ScanTarget target : targets) {
-                if (target.isHeaderTarget || target.isPathTarget || target.isXmlTarget || target.isJsonPathTarget || target.isEncodedXmlTarget || target.paramType == HttpParameterType.URL || target.paramType == HttpParameterType.BODY ||
+                if (target.isHeaderTarget || target.isPathTarget || target.isXmlTarget || target.isJsonPathTarget || target.isEncodedXmlTarget || target.isEncodedJsonTarget || target.paramType == HttpParameterType.URL || target.paramType == HttpParameterType.BODY ||
                         target.paramType == HttpParameterType.JSON || target.paramType == HttpParameterType.MULTIPART_ATTRIBUTE) {
                     isAdd = 1;
                     requestBase += "+" + target.name;
@@ -648,7 +649,7 @@ public class BurpExtender implements BurpExtension {
             boolean anyVulnFound = false;
 
             for (ScanTarget target : targets) {
-                boolean valid = target.isHeaderTarget || target.isPathTarget || target.isXmlTarget || target.isJsonPathTarget || target.isEncodedXmlTarget || target.paramType == HttpParameterType.URL ||
+                boolean valid = target.isHeaderTarget || target.isPathTarget || target.isXmlTarget || target.isJsonPathTarget || target.isEncodedXmlTarget || target.isEncodedJsonTarget || target.paramType == HttpParameterType.URL ||
                         target.paramType == HttpParameterType.BODY || target.paramType == HttpParameterType.JSON || target.paramType == HttpParameterType.MULTIPART_ATTRIBUTE;
                 if (!valid) continue;
 
@@ -662,6 +663,7 @@ public class BurpExtender implements BurpExtension {
                 List<LogEntry> quoteEntries = new ArrayList<>();
                 List<LogEntry> numEntries = new ArrayList<>();
                 List<LogEntry> commaEntries = new ArrayList<>();
+                List<LogEntry> parenCloseEntries = new ArrayList<>();
                 List<LogEntry> expEntries = new ArrayList<>();
                 List<LogEntry> divEntries = new ArrayList<>();
                 List<LogEntry> sleepEntries = new ArrayList<>();
@@ -673,6 +675,9 @@ public class BurpExtender implements BurpExtension {
                 boolean stopAfterCurrentRule = false;
                 boolean numVuln = false;
                 boolean commaVuln = false;
+                boolean parenCloseVuln = false;
+                boolean dmOrderbyVuln = false;
+                boolean db2OrderbyVuln = false;
                 boolean fuzzyVuln = false;
                 boolean backtickVuln = false;
                 boolean expVuln = false;
@@ -868,9 +873,7 @@ public class BurpExtender implements BurpExtension {
                                         key, simBasePoc2, simPoc1Poc2, step2Ok, compareOk));
 
                                 if (step2Ok && compareOk) {
-                                    boolean poc3OrPoc4Hit = false;
-                                    String parenCompareBody = null;
-                                    String parenPayloadSuffix = null;
+                                    boolean poc3Accepted = false;
                                     String valueOneBody = null;
 
                                     {
@@ -901,51 +904,14 @@ public class BurpExtender implements BurpExtension {
                                             appendLog(String.format("  逗号测试 [%s] poc3=value,1 sim(base,poc3)=%.4f sim(poc1,poc3)=%.4f result=%s",
                                                     key, simBasePoc3, simPoc1Poc3, poc3Hit));
                                             if (poc3Hit) {
-                                                poc3OrPoc4Hit = true;
+                                                poc3Accepted = true;
                                                 valueOneBody = poc3Body;
-                                                parenCompareBody = poc3Body;
-                                                parenPayloadSuffix = ",(1)";
                                             }
                                         }
                                     }
 
-                                    if (!poc3OrPoc4Hit) {
-                                        String poc4Value = value + ",2";
-                                        HttpRequest poc4Req = buildMutatedRequest(req, target, poc4Value);
-                                        long t4 = System.currentTimeMillis();
-                                        HttpRequestResponse poc4Result = sendRequestWithInterval(poc4Req);
-                                        long cost4 = System.currentTimeMillis() - t4;
-                                        sentRequests++;
-                                        if (cost4 > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
-                                        HttpResponse poc4Resp = poc4Result.response();
-                                        boolean poc4Ok = (poc4Resp != null && poc4Resp.statusCode() >= 200 && poc4Resp.statusCode() < 300);
-                                        if (poc4Ok && cost4 < quickBaselineCost) quickBaselineCost = cost4;
-
-                                        int code4 = poc4Ok ? poc4Resp.statusCode() : 0;
-                                        HttpRequestResponse poc4Display = buildDisplayMessage(poc4Req, poc4Result);
-                                        LogEntry poc4Entry = addDetailEntry(new LogEntry(count.get(), toolFlag, poc4Display,
-                                                poc4Req.url().toString(),
-                                                key, poc4Value, "", requestMd5, (int) cost4, "end", code4, false));
-                                        paramEntries.add(poc4Entry);
-                                        commaEntries.add(poc4Entry);
-
-                                        if (poc4Ok) {
-                                            String poc4Body = poc4Resp.bodyToString();
-                                            double simBasePoc4 = jaccardSimilarity(baseBody, poc4Body);
-                                            double simPoc1Poc4 = jaccardSimilarity(poc1Body, poc4Body);
-                                            boolean poc4Hit = simBasePoc4 > 0.90 && simPoc1Poc4 < 0.90;
-                                            appendLog(String.format("  逗号测试 [%s] poc4=value,2 sim(base,poc4)=%.4f sim(poc1,poc4)=%.4f result=%s",
-                                                    key, simBasePoc4, simPoc1Poc4, poc4Hit));
-                                            if (poc4Hit) {
-                                                poc3OrPoc4Hit = true;
-                                                parenCompareBody = poc4Body;
-                                                parenPayloadSuffix = ",(2)";
-                                            }
-                                        }
-                                    }
-
-                                    if (poc3OrPoc4Hit && parenCompareBody != null) {
-                                        String parenValue = value + parenPayloadSuffix;
+                                    if (poc3Accepted && valueOneBody != null) {
+                                        String parenValue = value + ",(1)";
                                         HttpRequest parenReq = buildMutatedRequest(req, target, parenValue);
                                         long tparen = System.currentTimeMillis();
                                         HttpRequestResponse parenResult = sendRequestWithInterval(parenReq);
@@ -967,13 +933,13 @@ public class BurpExtender implements BurpExtension {
                                         double simParen = 0.0;
                                         boolean parenHit = false;
                                         if (parenOk) {
-                                            simParen = jaccardSimilarity(parenCompareBody, parenResp.bodyToString());
+                                            simParen = jaccardSimilarity(valueOneBody, parenResp.bodyToString());
                                             parenHit = simParen > 0.90;
                                         }
                                         appendLog(String.format("  逗号测试 [%s] paren=%s sim(paren,compare)=%.4f result=%s",
                                                 key, parenValue, simParen, parenHit));
 
-                                        if (parenHit && ",(1)".equals(parenPayloadSuffix)) {
+                                        if (parenHit) {
                                             String sub21Value = value + ",(2-1)";
                                             HttpRequest sub21Req = buildMutatedRequest(req, target, sub21Value);
                                             long tSub21 = System.currentTimeMillis();
@@ -1023,51 +989,221 @@ public class BurpExtender implements BurpExtension {
                                                 commaEntries.add(sub11Entry);
 
                                                 double simSub11 = 0.0;
+                                                double simSub11V1 = 0.0;
                                                 boolean sub11Hit = false;
                                                 if (sub11Ok) {
                                                     simSub11 = jaccardSimilarity(poc1Body, sub11Resp.bodyToString());
+                                                    simSub11V1 = jaccardSimilarity(valueOneBody, sub11Resp.bodyToString());
                                                     sub11Hit = simSub11 > 0.90;
                                                 }
-                                                appendLog(String.format("  逗号测试 [%s] sub=%s sim(value,0,sub)=%.4f result=%s",
-                                                        key, sub11Value, simSub11, sub11Hit));
+                                                appendLog(String.format("  逗号测试 [%s] sub=%s sim(value,0,sub)=%.4f sim(value,1,sub)=%.4f result=%s",
+                                                        key, sub11Value, simSub11, simSub11V1, sub11Hit));
                                                 commaVuln = sub11Hit;
-                                            }
-                                        } else if (parenHit && ",(2)".equals(parenPayloadSuffix)) {
-                                            String sub31Value = value + ",(3-1)";
-                                            HttpRequest sub31Req = buildMutatedRequest(req, target, sub31Value);
-                                            long tSub31 = System.currentTimeMillis();
-                                            HttpRequestResponse sub31Result = sendRequestWithInterval(sub31Req);
-                                            long costSub31 = System.currentTimeMillis() - tSub31;
-                                            sentRequests++;
-                                            if (costSub31 > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
-                                            HttpResponse sub31Resp = sub31Result.response();
-                                            boolean sub31Ok = (sub31Resp != null && sub31Resp.statusCode() >= 200 && sub31Resp.statusCode() < 300);
-                                            if (sub31Ok && costSub31 < quickBaselineCost) quickBaselineCost = costSub31;
 
-                                            int codeSub31 = sub31Ok ? sub31Resp.statusCode() : 0;
-                                            HttpRequestResponse sub31Display = buildDisplayMessage(sub31Req, sub31Result);
-                                            LogEntry sub31Entry = addDetailEntry(new LogEntry(count.get(), toolFlag, sub31Display,
-                                                    sub31Req.url().toString(),
-                                                    key, sub31Value, "", requestMd5, (int) costSub31, "end", codeSub31, false));
-                                            paramEntries.add(sub31Entry);
-                                            commaEntries.add(sub31Entry);
+                                                if (sub11Ok && simSub11 < 0.90 && simSub11V1 > 0.90) {
+                                                    // DM / DB2 ORDER BY 布尔注入：固定 CASE，比较错误分支与正常分支
+                                                    String dmFalseValue = value + ",(case when (1=2) then 1 else 1/0 end)";
+                                                    HttpRequest dmFalseReq = buildMutatedRequest(req, target, dmFalseValue);
+                                                    long tDmFalse = System.currentTimeMillis();
+                                                    HttpRequestResponse dmFalseResult = sendRequestWithInterval(dmFalseReq);
+                                                    long costDmFalse = System.currentTimeMillis() - tDmFalse;
+                                                    sentRequests++;
+                                                    if (costDmFalse > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
+                                                    HttpResponse dmFalseResp = dmFalseResult.response();
+                                                    boolean dmFalseOk = (dmFalseResp != null && dmFalseResp.statusCode() >= 200 && dmFalseResp.statusCode() < 300);
+                                                    if (dmFalseOk && costDmFalse < quickBaselineCost) quickBaselineCost = costDmFalse;
 
-                                            double simSub31 = 0.0;
-                                            boolean sub31Hit = false;
-                                            if (sub31Ok) {
-                                                simSub31 = jaccardSimilarity(poc1Body, sub31Resp.bodyToString());
-                                                sub31Hit = simSub31 > 0.90;
+                                                    int codeDmFalse = dmFalseOk ? dmFalseResp.statusCode() : 0;
+                                                    HttpRequestResponse dmFalseDisplay = buildDisplayMessage(dmFalseReq, dmFalseResult);
+                                                    LogEntry dmFalseEntry = addDetailEntry(new LogEntry(count.get(), toolFlag, dmFalseDisplay,
+                                                            dmFalseReq.url().toString(),
+                                                            key, dmFalseValue, "", requestMd5, (int) costDmFalse, "end", codeDmFalse, false));
+                                                    paramEntries.add(dmFalseEntry);
+                                                    commaEntries.add(dmFalseEntry);
+
+                                                    double simDmFalse = 0.0;
+                                                    boolean dmFalseHit = false;
+                                                    if (dmFalseOk) {
+                                                        simDmFalse = jaccardSimilarity(poc1Body, dmFalseResp.bodyToString());
+                                                        dmFalseHit = simDmFalse > 0.90;
+                                                    }
+                                                    appendLog(String.format("  dm_orderby测试 [%s] payload=%s sim(value,0,payload)=%.4f result=%s",
+                                                            key, dmFalseValue, simDmFalse, dmFalseHit));
+
+                                                    String dmTrueValue = value + ",(case when (1=1) then 1 else 1/0 end)";
+                                                    HttpRequest dmTrueReq = buildMutatedRequest(req, target, dmTrueValue);
+                                                    long tDmTrue = System.currentTimeMillis();
+                                                    HttpRequestResponse dmTrueResult = sendRequestWithInterval(dmTrueReq);
+                                                    long costDmTrue = System.currentTimeMillis() - tDmTrue;
+                                                    sentRequests++;
+                                                    if (costDmTrue > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
+                                                    HttpResponse dmTrueResp = dmTrueResult.response();
+                                                    boolean dmTrueOk = (dmTrueResp != null && dmTrueResp.statusCode() >= 200 && dmTrueResp.statusCode() < 300);
+                                                    if (dmTrueOk && costDmTrue < quickBaselineCost) quickBaselineCost = costDmTrue;
+
+                                                    int codeDmTrue = dmTrueOk ? dmTrueResp.statusCode() : 0;
+                                                    HttpRequestResponse dmTrueDisplay = buildDisplayMessage(dmTrueReq, dmTrueResult);
+                                                    LogEntry dmTrueEntry = addDetailEntry(new LogEntry(count.get(), toolFlag, dmTrueDisplay,
+                                                            dmTrueReq.url().toString(),
+                                                            key, dmTrueValue, "", requestMd5, (int) costDmTrue, "end", codeDmTrue, false));
+                                                    paramEntries.add(dmTrueEntry);
+                                                    commaEntries.add(dmTrueEntry);
+
+                                                    double simDmTrue = 0.0;
+                                                    boolean dmTrueHit = false;
+                                                    if (dmTrueOk) {
+                                                        simDmTrue = jaccardSimilarity(valueOneBody, dmTrueResp.bodyToString());
+                                                        dmTrueHit = simDmTrue > 0.90;
+                                                    }
+                                                    appendLog(String.format("  dm_orderby测试 [%s] payload=%s sim(value,1,payload)=%.4f result=%s",
+                                                            key, dmTrueValue, simDmTrue, dmTrueHit));
+
+                                                    if (dmFalseHit && dmTrueHit) {
+                                                        dmOrderbyVuln = true;
+                                                    } else {
+                                                        String db2FalseValue = value + ",(case when (1=2) then 1 else json(a) end)";
+                                                        HttpRequest db2FalseReq = buildMutatedRequest(req, target, db2FalseValue);
+                                                        long tDb2False = System.currentTimeMillis();
+                                                        HttpRequestResponse db2FalseResult = sendRequestWithInterval(db2FalseReq);
+                                                        long costDb2False = System.currentTimeMillis() - tDb2False;
+                                                        sentRequests++;
+                                                        if (costDb2False > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
+                                                        HttpResponse db2FalseResp = db2FalseResult.response();
+                                                        boolean db2FalseOk = (db2FalseResp != null && db2FalseResp.statusCode() >= 200 && db2FalseResp.statusCode() < 300);
+                                                        if (db2FalseOk && costDb2False < quickBaselineCost) quickBaselineCost = costDb2False;
+
+                                                        int codeDb2False = db2FalseOk ? db2FalseResp.statusCode() : 0;
+                                                        HttpRequestResponse db2FalseDisplay = buildDisplayMessage(db2FalseReq, db2FalseResult);
+                                                        LogEntry db2FalseEntry = addDetailEntry(new LogEntry(count.get(), toolFlag, db2FalseDisplay,
+                                                                db2FalseReq.url().toString(),
+                                                                key, db2FalseValue, "", requestMd5, (int) costDb2False, "end", codeDb2False, false));
+                                                        paramEntries.add(db2FalseEntry);
+                                                        commaEntries.add(db2FalseEntry);
+
+                                                        double simDb2False = 0.0;
+                                                        boolean db2FalseHit = false;
+                                                        if (db2FalseOk) {
+                                                            simDb2False = jaccardSimilarity(poc1Body, db2FalseResp.bodyToString());
+                                                            db2FalseHit = simDb2False > 0.90;
+                                                        }
+                                                        appendLog(String.format("  db2_orderby测试 [%s] payload=%s sim(value,0,payload)=%.4f result=%s",
+                                                                key, db2FalseValue, simDb2False, db2FalseHit));
+
+                                                        String db2TrueValue = value + ",(case when (1=1) then 1 else json(a) end)";
+                                                        HttpRequest db2TrueReq = buildMutatedRequest(req, target, db2TrueValue);
+                                                        long tDb2True = System.currentTimeMillis();
+                                                        HttpRequestResponse db2TrueResult = sendRequestWithInterval(db2TrueReq);
+                                                        long costDb2True = System.currentTimeMillis() - tDb2True;
+                                                        sentRequests++;
+                                                        if (costDb2True > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
+                                                        HttpResponse db2TrueResp = db2TrueResult.response();
+                                                        boolean db2TrueOk = (db2TrueResp != null && db2TrueResp.statusCode() >= 200 && db2TrueResp.statusCode() < 300);
+                                                        if (db2TrueOk && costDb2True < quickBaselineCost) quickBaselineCost = costDb2True;
+
+                                                        int codeDb2True = db2TrueOk ? db2TrueResp.statusCode() : 0;
+                                                        HttpRequestResponse db2TrueDisplay = buildDisplayMessage(db2TrueReq, db2TrueResult);
+                                                        LogEntry db2TrueEntry = addDetailEntry(new LogEntry(count.get(), toolFlag, db2TrueDisplay,
+                                                                db2TrueReq.url().toString(),
+                                                                key, db2TrueValue, "", requestMd5, (int) costDb2True, "end", codeDb2True, false));
+                                                        paramEntries.add(db2TrueEntry);
+                                                        commaEntries.add(db2TrueEntry);
+
+                                                        double simDb2True = 0.0;
+                                                        boolean db2TrueHit = false;
+                                                        if (db2TrueOk) {
+                                                            simDb2True = jaccardSimilarity(valueOneBody, db2TrueResp.bodyToString());
+                                                            db2TrueHit = simDb2True > 0.90;
+                                                        }
+                                                        appendLog(String.format("  db2_orderby测试 [%s] payload=%s sim(value,1,payload)=%.4f result=%s",
+                                                                key, db2TrueValue, simDb2True, db2TrueHit));
+
+                                                        if (db2FalseHit && db2TrueHit) {
+                                                            db2OrderbyVuln = true;
+                                                        }
+                                                    }
+                                                }
                                             }
-                                            appendLog(String.format("  逗号测试 [%s] sub=%s sim(value,0,sub)=%.4f result=%s",
-                                                    key, sub31Value, simSub31, sub31Hit));
-                                            commaVuln = sub31Hit;
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    if (commaVuln) {
+                    if (commaVuln || dmOrderbyVuln || db2OrderbyVuln) {
+                        stopAfterCurrentRule = true;
+                    }
+
+                    // 括号闭合布尔注入：
+                    // value') and 1=1--  返回接近原始响应，value') and 1=2--  明显偏离原始响应。
+                    if (!stopAfterCurrentRule) {
+                        String baseBody = resp.bodyToString();
+                        String[][] candidates = {
+                                {"') and 1=1-- ", "') and 1=2-- "}
+                        };
+                        for (String[] pair : candidates) {
+                            String trueValue = value + pair[0];
+                            HttpRequest trueReq = buildMutatedRequest(req, target, trueValue);
+                            long tTrue = System.currentTimeMillis();
+                            HttpRequestResponse trueResult = sendRequestWithInterval(trueReq);
+                            long costTrue = System.currentTimeMillis() - tTrue;
+                            sentRequests++;
+                            if (costTrue > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
+                            HttpResponse trueResp = trueResult.response();
+                            boolean trueOk = (trueResp != null && trueResp.statusCode() >= 200 && trueResp.statusCode() < 300);
+                            if (trueOk && costTrue < quickBaselineCost) quickBaselineCost = costTrue;
+
+                            int codeTrue = trueOk ? trueResp.statusCode() : 0;
+                            HttpRequestResponse trueDisplay = buildDisplayMessage(trueReq, trueResult);
+                            LogEntry trueEntry = addDetailEntry(new LogEntry(count.get(), toolFlag, trueDisplay,
+                                    trueReq.url().toString(),
+                                    key, trueValue, "", requestMd5, (int) costTrue, "end", codeTrue, false));
+                            paramEntries.add(trueEntry);
+                            parenCloseEntries.add(trueEntry);
+
+                            double simTrue = 0.0;
+                            boolean trueHit = false;
+                            if (trueOk) {
+                                simTrue = jaccardSimilarity(baseBody, trueResp.bodyToString());
+                                trueHit = simTrue > 0.90;
+                            }
+                            appendLog(String.format("  括号闭合测试 [%s] payload=%s sim(base,payload)=%.4f result=%s",
+                                    key, trueValue, simTrue, trueHit));
+                            if (!trueHit) continue;
+
+                            String falseValue = value + pair[1];
+                            HttpRequest falseReq = buildMutatedRequest(req, target, falseValue);
+                            long tFalse = System.currentTimeMillis();
+                            HttpRequestResponse falseResult = sendRequestWithInterval(falseReq);
+                            long costFalse = System.currentTimeMillis() - tFalse;
+                            sentRequests++;
+                            if (costFalse > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
+                            HttpResponse falseResp = falseResult.response();
+                            boolean falseOk = (falseResp != null && falseResp.statusCode() >= 200 && falseResp.statusCode() < 300);
+                            if (falseOk && costFalse < quickBaselineCost) quickBaselineCost = costFalse;
+
+                            int codeFalse = falseOk ? falseResp.statusCode() : 0;
+                            HttpRequestResponse falseDisplay = buildDisplayMessage(falseReq, falseResult);
+                            LogEntry falseEntry = addDetailEntry(new LogEntry(count.get(), toolFlag, falseDisplay,
+                                    falseReq.url().toString(),
+                                    key, falseValue, "", requestMd5, (int) costFalse, "end", codeFalse, false));
+                            paramEntries.add(falseEntry);
+                            parenCloseEntries.add(falseEntry);
+
+                            double simFalse = 0.0;
+                            boolean falseHit = false;
+                            if (falseOk) {
+                                simFalse = jaccardSimilarity(baseBody, falseResp.bodyToString());
+                                falseHit = simFalse < 0.90;
+                            }
+                            appendLog(String.format("  括号闭合测试 [%s] payload=%s sim(base,payload)=%.4f result=%s",
+                                    key, falseValue, simFalse, falseHit));
+                            if (falseHit) {
+                                parenCloseVuln = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (parenCloseVuln) {
                         stopAfterCurrentRule = true;
                     }
 
@@ -1502,7 +1638,7 @@ public class BurpExtender implements BurpExtension {
                 }
 
                 // ── 汇总当前参数结论 ────────────────────────────
-                boolean paramVuln = quoteVuln || numVuln || commaVuln || fuzzyVuln || backtickVuln || expVuln || divVuln || sleepVuln || errorVuln || diyVuln;
+                boolean paramVuln = quoteVuln || numVuln || commaVuln || dmOrderbyVuln || db2OrderbyVuln || parenCloseVuln || fuzzyVuln || backtickVuln || expVuln || divVuln || sleepVuln || errorVuln || diyVuln;
                 List<String> triggeredSigns = new ArrayList<>();
                 if (quoteVuln) {
                     triggeredSigns.add("✔ 单引号拼接注入");
@@ -1514,8 +1650,20 @@ public class BurpExtender implements BurpExtension {
                     appendLog("【数字型注入】参数:" + key + " 触发 value-0-0-0/value-abc 相似度规则");
                 }
                 if (commaVuln) {
-                triggeredSigns.add("✔ order注入");
-                appendLog("【order注入】参数:" + key + " 触发逗号表达式 Jaccard 规则");
+                triggeredSigns.add("✔ limit注入");
+                appendLog("【limit注入】参数:" + key + " 触发逗号表达式 Jaccard 规则");
+                }
+                if (dmOrderbyVuln) {
+                    triggeredSigns.add("✔ dm_orderby注入");
+                    appendLog("【dm_orderby注入】参数:" + key + " 触发达梦 ORDER BY CASE 1/0 Jaccard 规则");
+                }
+                if (db2OrderbyVuln) {
+                    triggeredSigns.add("✔ db2_orderby注入");
+                    appendLog("【db2_orderby注入】参数:" + key + " 触发 DB2 ORDER BY CASE json(a) Jaccard 规则");
+                }
+                if (parenCloseVuln) {
+                    triggeredSigns.add("✔ 括号闭合注入");
+                    appendLog("【括号闭合注入】参数:" + key + " 触发 value') and 1=1/1=2 布尔 Jaccard 规则");
                 }
                 if (fuzzyVuln) {
                     triggeredSigns.add("✔ 模糊查询注入");
@@ -1551,7 +1699,10 @@ public class BurpExtender implements BurpExtension {
                 if (paramVuln) {
                     if (quoteVuln) markEntries(quoteEntries, "✔ 单引号拼接注入");
                     if (numVuln) markEntries(numEntries, "✔ 数字型注入");
-                    if (commaVuln) markEntries(commaEntries, "✔ order注入");
+                    if (commaVuln) markEntries(commaEntries, "✔ limit注入");
+                    if (dmOrderbyVuln) markEntries(commaEntries, "✔ dm_orderby注入");
+                    if (db2OrderbyVuln) markEntries(commaEntries, "✔ db2_orderby注入");
+                    if (parenCloseVuln) markEntries(parenCloseEntries, "✔ 括号闭合注入");
                     if (fuzzyVuln) markEntries(fuzzyEntries, "✔ 模糊查询注入");
                     if (backtickVuln) markEntries(backtickEntries, "✔ 反引号注入");
                     if (expVuln) markEntries(expEntries, "✔ 表达式注入(exp)");
@@ -1709,6 +1860,12 @@ public class BurpExtender implements BurpExtension {
             if (gen != null && scanGeneration.get() != gen) {
                 throw new ScanAbortedException();
             }
+            // Rebuilt requests are HTTP/1.1 and must be sent as HTTP/1.1, otherwise
+            // Burp upgrades them and applies HTTP/2 chunked framing to the body.
+            // Untouched HTTP/2 requests keep the default mode.
+            if ("HTTP/1.1".equalsIgnoreCase(req.httpVersion())) {
+                return http.sendRequest(req, HttpMode.HTTP_1);
+            }
             return http.sendRequest(req);
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
@@ -1808,19 +1965,24 @@ public class BurpExtender implements BurpExtension {
 
     private HttpRequest buildMutatedRequest(HttpRequest req, ScanTarget target, String newValue) {
         if (target.isHeaderTarget) {
-            return updateHeaderValue(req, target.name, newValue);
+            return toCleanHttp11IfHttp2(req, updateHeaderValue(req, target.name, newValue));
         }
         if (target.isPathTarget) {
-            return updatePathValue(req, target.pathIndex, newValue);
+            return toCleanHttp11IfHttp2(req, updatePathValue(req, target.pathIndex, newValue));
         }
         if (target.isJsonPathTarget) {
             HttpRequest jsonReq = buildJsonPathRequest(req, target.jsonValueStart, target.jsonValueEnd, newValue);
-            if (jsonReq != req) return normalizeBodyFraming(jsonReq);
+            if (jsonReq != req) return jsonReq;
             return req;
         }
         if (target.isEncodedXmlTarget) {
             HttpRequest xmlReq = buildEncodedXmlRequest(req, target, newValue);
-            if (xmlReq != req) return normalizeBodyFraming(xmlReq);
+            if (xmlReq != req) return xmlReq;
+            return req;
+        }
+        if (target.isEncodedJsonTarget) {
+            HttpRequest jsonUrlReq = buildEncodedJsonUrlRequest(req, target, newValue);
+            if (jsonUrlReq != req) return jsonUrlReq;
             return req;
         }
         HttpParameterType type = target.paramType;
@@ -1836,43 +1998,161 @@ public class BurpExtender implements BurpExtension {
 
         if (xmlLike) {
             HttpRequest xmlReq = buildXmlRequest(req, target.name, newValue);
-            if (xmlReq != req) return normalizeBodyFraming(xmlReq);
+            if (xmlReq != req) return xmlReq;
             return req;
         }
 
-        return req.withUpdatedParameters(HttpParameter.parameter(target.name, newValue, type));
+        if (type == HttpParameterType.BODY) {
+            HttpRequest formReq = buildFormBodyParamRequest(req, target.name, newValue);
+            if (formReq != req) return formReq;
+        }
+
+        HttpRequest updated = req.withUpdatedParameters(HttpParameter.parameter(target.name, newValue, type));
+        return toCleanHttp11IfHttp2(req, updated);
+    }
+
+    /**
+     * Any Montoya mutation on a captured HTTP/2 request can make Burp serialize
+     * chunked framing into the HTTP/2 message, which the server rejects with 400.
+     * Rebuild such mutated requests as clean HTTP/1.1 before sending.
+     */
+    private HttpRequest toCleanHttp11IfHttp2(HttpRequest original, HttpRequest mutated) {
+        if (mutated == null || mutated == original) return mutated;
+        if ("HTTP/1.1".equalsIgnoreCase(mutated.httpVersion())) return mutated;
+        if (!"HTTP/2".equalsIgnoreCase(original.httpVersion())) return mutated;
+        return buildRawHttp11Request(mutated, mutated.path(), mutated.bodyToString());
+    }
+
+    /**
+     * Replaces one parameter in an application/x-www-form-urlencoded (or plain name=value)
+     * body and lets normalizeBodyFraming recalculate Content-Length. This avoids sending
+     * a body whose framing headers disagree with the updated parameter value.
+     */
+    private HttpRequest buildFormBodyParamRequest(HttpRequest req, String paramName, String newValue) {
+        String body = req.bodyToString();
+        if (body == null || body.isEmpty()) return req;
+        if (findRawFormValue(body, paramName) == null) return req;
+        String encoded = urlEncodeQueryValue(newValue);
+        String updated = replaceRawFormValue(body, paramName, encoded);
+        if (updated.equals(body)) return req;
+        return withUpdatedBodySafely(req, updated);
+    }
+
+    /**
+     * Burp's normalized representation of captured HTTP/2 requests gets rewritten
+     * with Transfer-Encoding: chunked (plus random chunk extensions) when its body
+     * is changed through withBody or http2Request. Those requests are rejected by
+     * the HTTP/2 server, giving zero-length responses. Rebuild modified-body
+     * requests as a plain HTTP/1.1 request instead; the target negotiates TLS and
+     * parses the same method, headers and body.
+     */
+    private HttpRequest withUpdatedBodySafely(HttpRequest req, String newBody) {
+        if ("HTTP/1.1".equalsIgnoreCase(req.httpVersion())) {
+            return req.withBody(newBody);
+        }
+        return buildRawHttp11BodyRequest(req, newBody);
+    }
+
+    private HttpRequest buildRawHttp11BodyRequest(HttpRequest req, String newBody) {
+        return buildRawHttp11Request(req, req.path(), newBody);
+    }
+
+    private HttpRequest buildRawHttp11Request(HttpRequest req, String requestPath, String newBody) {
+        try {
+            String host = req.headerValue("Host");
+            if (host == null || host.trim().isEmpty()) {
+                host = req.httpService().host();
+                int port = req.httpService().port();
+                boolean defaultPort = req.httpService().secure() ? port == 443 : port == 80;
+                if (!defaultPort) host = host + ":" + port;
+            }
+            StringBuilder raw = new StringBuilder();
+            raw.append(req.method()).append(' ').append(requestPath).append(" HTTP/1.1\r\n");
+            for (HttpHeader h : req.headers()) {
+                String n = h.name();
+                if (n == null) continue;
+                String lower = n.toLowerCase();
+                if (lower.startsWith(":") || lower.equals("host") || lower.equals("content-length")
+                        || lower.equals("transfer-encoding")) {
+                    continue;
+                }
+                raw.append(n).append(": ").append(h.value()).append("\r\n");
+            }
+            raw.append("Host: ").append(host).append("\r\n");
+            int bodyLength = newBody == null ? 0 : newBody.getBytes(StandardCharsets.UTF_8).length;
+            if (bodyLength > 0) {
+                raw.append("Content-Length: ").append(bodyLength).append("\r\n");
+            }
+            raw.append("\r\n");
+            if (newBody != null) raw.append(newBody);
+            return HttpRequest.httpRequest(req.httpService(), raw.toString());
+        } catch (Throwable ignored) {
+            return req.withBody(newBody);
+        }
     }
 
     private HttpRequest buildUrlParamRequest(HttpRequest req, String paramName, String newValue) {
         try {
-            URI uri = URI.create(req.url().toString());
-            String rawQuery = uri.getRawQuery();
-            if (rawQuery == null || rawQuery.isEmpty()) return req;
+            String[] urlParts = splitUrlQuery(req.url().toString());
+            if (urlParts == null) return req;
+            String encodedValue = urlEncodeQueryValue(newValue);
+            String updatedQuery = replaceRawFormValue(urlParts[1], paramName, encodedValue);
+            if (updatedQuery.equals(urlParts[1])) return req;
 
-            String[] parts = rawQuery.split("&", -1);
-            boolean replaced = false;
-            for (int i = 0; i < parts.length; i++) {
-                String item = parts[i];
-                int eq = item.indexOf('=');
-                String rawKey = eq >= 0 ? item.substring(0, eq) : item;
-                String key = urlDecode(rawKey);
-                if (!paramName.equals(key)) continue;
+            String path = req.path();
+            int q = path.indexOf('?');
+            String basePath = q >= 0 ? path.substring(0, q) : path;
+            HttpRequest fresh = buildRawHttp11Request(req, basePath + "?" + updatedQuery, req.bodyToString());
+            if (fresh != null && fresh != req) return fresh;
 
-                String encodedValue = urlEncodeQueryValue(newValue);
-                parts[i] = rawKey + "=" + encodedValue;
-                replaced = true;
-                break;
+            return req.withUpdatedParameters(HttpParameter.parameter(paramName, newValue, HttpParameterType.URL));
+        } catch (Exception ignored) {
+            return req;
+        }
+    }
+
+    private HttpRequest buildEncodedJsonUrlRequest(HttpRequest req, ScanTarget target, String newValue) {
+        try {
+            String[] urlParts = splitUrlQuery(req.url().toString());
+            if (urlParts == null) return req;
+            String rawValue = findRawFormValue(urlParts[1], target.wrapperParam);
+            if (rawValue == null) return req;
+
+            String decoded = rawValue;
+            for (int i = 0; i < target.wrapperEncodeDepth; i++) {
+                String next = urlDecode(decoded);
+                if (next.equals(decoded)) return req;
+                decoded = next;
             }
-            if (!replaced) return req;
-
-            StringBuilder newUrl = new StringBuilder();
-            newUrl.append(uri.getScheme()).append("://").append(uri.getRawAuthority());
-            newUrl.append(uri.getRawPath() == null ? "/" : uri.getRawPath());
-            newUrl.append('?').append(String.join("&", parts));
-            if (uri.getRawFragment() != null && !uri.getRawFragment().isEmpty()) {
-                newUrl.append('#').append(uri.getRawFragment());
+            if (target.jsonValueStart < 0 || target.jsonValueEnd < target.jsonValueStart
+                    || target.jsonValueEnd > decoded.length()) {
+                return req;
             }
-            return applyRequestUrl(req, newUrl.toString());
+
+            String literal = "\"" + escapeJson(newValue) + "\"";
+            String mutated = decoded.substring(0, target.jsonValueStart) + literal + decoded.substring(target.jsonValueEnd);
+
+            // Montoya HttpRequest has no public URL setter. withUpdatedParameters is the
+            // working API for query values; hand it the value in the encoding layer
+            // immediately below the raw query layer so it performs the final encode.
+            String apiValue = mutated;
+            int extraLayers = Math.max(0, target.wrapperEncodeDepth - 1);
+            for (int i = 0; i < extraLayers; i++) {
+                apiValue = urlEncodeQueryValue(apiValue);
+            }
+            HttpRequest viaApi = req.withUpdatedParameters(
+                    HttpParameter.parameter(target.wrapperParam, apiValue, HttpParameterType.URL));
+            if (isUrlChanged(req, viaApi)) return viaApi;
+
+            String encoded = mutated;
+            int encodePasses = Math.max(1, target.wrapperEncodeDepth);
+            for (int i = 0; i < encodePasses; i++) {
+                encoded = urlEncodeQueryValue(encoded);
+            }
+            String updatedQuery = replaceRawFormValue(urlParts[1], target.wrapperParam, encoded);
+            if (updatedQuery.equals(urlParts[1])) return req;
+            String newUrl = urlParts[0] + "?" + updatedQuery + urlParts[2];
+            return applyRequestUrl(req, newUrl);
         } catch (Exception ignored) {
             return req;
         }
@@ -1915,6 +2195,14 @@ public class BurpExtender implements BurpExtension {
             }
             if (uri.getRawFragment() != null && !uri.getRawFragment().isEmpty()) {
                 newUrl.append('#').append(uri.getRawFragment());
+            }
+
+            if ("HTTP/2".equalsIgnoreCase(req.httpVersion())) {
+                String pathWithQuery = pathBuilder.toString();
+                if (uri.getRawQuery() != null && !uri.getRawQuery().isEmpty()) {
+                    pathWithQuery += "?" + uri.getRawQuery();
+                }
+                return buildRawHttp11Request(req, pathWithQuery, req.bodyToString());
             }
 
             HttpRequest updated = applyRequestPath(req, newUrl.toString());
@@ -2021,6 +2309,13 @@ public class BurpExtender implements BurpExtension {
                     continue;
                 }
             }
+            if (type == HttpParameterType.URL) {
+                List<ScanTarget> embeddedJsonTargets = buildEncodedJsonUrlTargets(req, para.name());
+                if (!embeddedJsonTargets.isEmpty()) {
+                    targets.addAll(embeddedJsonTargets);
+                    continue;
+                }
+            }
             if (type == HttpParameterType.URL || type == HttpParameterType.BODY || type == HttpParameterType.MULTIPART_ATTRIBUTE) {
                 targets.add(ScanTarget.parameterTarget(para));
             }
@@ -2083,6 +2378,51 @@ public class BurpExtender implements BurpExtension {
             if (!targets.isEmpty()) return targets;
         }
         return targets;
+    }
+
+    /**
+     * Parses a URL parameter whose decoded value is a JSON object/array, for example
+     * id=%7B"uid"%3A1%2C"id"%3A"1"%7D -> id.uid=1, id.id=1. Supports multiple URL-encoding layers.
+     */
+    private List<ScanTarget> buildEncodedJsonUrlTargets(HttpRequest req, String paramName) {
+        List<ScanTarget> result = new ArrayList<>();
+        String[] urlParts = splitUrlQuery(req.url().toString());
+        if (urlParts == null) return result;
+        String rawValue = findRawFormValue(urlParts[1], paramName);
+        if (rawValue == null || rawValue.isEmpty()) return result;
+
+        String decoded = rawValue;
+        for (int depth = 0; depth <= MAX_URL_DECODE_DEPTH; depth++) {
+            if (depth > 0) {
+                String next = urlDecode(decoded);
+                if (next.equals(decoded)) break;
+                decoded = next;
+            }
+            String trimmed = decoded.trim();
+            if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) continue;
+
+            List<ScanTarget> parsed = new ArrayList<>();
+            int start = skipJsonWhitespace(decoded, 0);
+            if (start >= decoded.length()) continue;
+            int end = parseJsonValue(decoded, start, "", parsed, 0);
+            if (end < 0 || skipJsonWhitespace(decoded, end) != decoded.length() || parsed.isEmpty()) continue;
+            for (ScanTarget leaf : parsed) {
+                result.add(ScanTarget.encodedJsonUrlTarget(paramName + "." + leaf.name, leaf.value,
+                        leaf.jsonValueStart, leaf.jsonValueEnd, paramName, depth));
+            }
+            return result;
+        }
+        return result;
+    }
+
+    private String[] splitUrlQuery(String url) {
+        if (url == null) return null;
+        int hash = url.indexOf('#');
+        String fragment = hash >= 0 ? url.substring(hash) : "";
+        String withoutFragment = hash >= 0 ? url.substring(0, hash) : url;
+        int question = withoutFragment.indexOf('?');
+        if (question < 0) return null;
+        return new String[]{withoutFragment.substring(0, question), withoutFragment.substring(question + 1), fragment};
     }
 
     private void addJsonTargets(String body, List<ScanTarget> targets) {
@@ -2379,6 +2719,7 @@ public class BurpExtender implements BurpExtension {
         final boolean isXmlTarget;
         final boolean isJsonPathTarget;
         final boolean isEncodedXmlTarget;
+        final boolean isEncodedJsonTarget;
         final String name;
         final String value;
         final HttpParameterType paramType;
@@ -2393,18 +2734,19 @@ public class BurpExtender implements BurpExtension {
                            String name, String value, HttpParameterType paramType, int pathIndex,
                            int jsonValueStart, int jsonValueEnd) {
             this(isHeaderTarget, isPathTarget, isXmlTarget, isJsonPathTarget, name, value, paramType, pathIndex,
-                    jsonValueStart, jsonValueEnd, false, null, null, 0);
+                    jsonValueStart, jsonValueEnd, false, false, null, null, 0);
         }
 
         private ScanTarget(boolean isHeaderTarget, boolean isPathTarget, boolean isXmlTarget, boolean isJsonPathTarget,
                            String name, String value, HttpParameterType paramType, int pathIndex,
-                           int jsonValueStart, int jsonValueEnd, boolean isEncodedXmlTarget,
+                           int jsonValueStart, int jsonValueEnd, boolean isEncodedXmlTarget, boolean isEncodedJsonTarget,
                            String wrapperParam, String nestedTag, int wrapperEncodeDepth) {
             this.isHeaderTarget = isHeaderTarget;
             this.isPathTarget = isPathTarget;
             this.isXmlTarget = isXmlTarget;
             this.isJsonPathTarget = isJsonPathTarget;
             this.isEncodedXmlTarget = isEncodedXmlTarget;
+            this.isEncodedJsonTarget = isEncodedJsonTarget;
             this.name = name;
             this.value = value;
             this.paramType = paramType;
@@ -2440,7 +2782,13 @@ public class BurpExtender implements BurpExtension {
         static ScanTarget encodedXmlTarget(String name, String value, String wrapperParam, String nestedTag,
                                            int wrapperEncodeDepth) {
             return new ScanTarget(false, false, false, false, name, value, null, -1, -1, -1,
-                    true, wrapperParam, nestedTag, wrapperEncodeDepth);
+                    true, false, wrapperParam, nestedTag, wrapperEncodeDepth);
+        }
+
+        static ScanTarget encodedJsonUrlTarget(String name, String value, int valueStart, int valueEnd,
+                                               String wrapperParam, int wrapperEncodeDepth) {
+            return new ScanTarget(false, false, false, false, name, value, null, -1, valueStart, valueEnd,
+                    false, true, wrapperParam, null, wrapperEncodeDepth);
         }
     }
 
@@ -2448,7 +2796,7 @@ public class BurpExtender implements BurpExtension {
         String body = req.bodyToString();
         if (valueStart < 0 || valueEnd < valueStart || valueEnd > body.length()) return req;
         String literal = "\"" + escapeJson(newValue) + "\"";
-        return req.withBody(body.substring(0, valueStart) + literal + body.substring(valueEnd));
+        return withUpdatedBodySafely(req, body.substring(0, valueStart) + literal + body.substring(valueEnd));
     }
 
     private String findRawFormValue(String body, String paramName) {
@@ -2494,7 +2842,7 @@ public class BurpExtender implements BurpExtension {
 
     private HttpRequest buildXmlRequest(HttpRequest req, String fieldName, String newValue) {
         String updated = buildXmlText(req.bodyToString(), fieldName, newValue);
-        return updated == null ? req : req.withBody(updated);
+        return updated == null ? req : withUpdatedBodySafely(req, updated);
     }
 
     private HttpRequest buildEncodedXmlRequest(HttpRequest req, ScanTarget target, String newValue) {
@@ -2517,7 +2865,7 @@ public class BurpExtender implements BurpExtension {
             encoded = urlEncodeQueryValue(encoded);
         }
         String updated = replaceRawFormValue(body, target.wrapperParam, encoded);
-        return updated.equals(body) ? req : req.withBody(updated);
+        return updated.equals(body) ? req : withUpdatedBodySafely(req, updated);
     }
 
     private boolean isJsonBody(HttpRequest req) {
