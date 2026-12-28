@@ -210,7 +210,7 @@ public class BurpExtender implements BurpExtension {
 
         stdout.println("hello xia sql!");
         stdout.println("你好 欢迎使用 瞎注-子夜!");
-        stdout.println("version:2.9.4");
+        stdout.println("version:2.9.5");
         api.extension().setName("xiaSQL-ziye");
         refreshCompiledErrorPatterns();
 
@@ -2132,18 +2132,10 @@ public class BurpExtender implements BurpExtension {
             String literal = "\"" + escapeJson(newValue) + "\"";
             String mutated = decoded.substring(0, target.jsonValueStart) + literal + decoded.substring(target.jsonValueEnd);
 
-            // Montoya HttpRequest has no public URL setter. withUpdatedParameters is the
-            // working API for query values; hand it the value in the encoding layer
-            // immediately below the raw query layer so it performs the final encode.
-            String apiValue = mutated;
-            int extraLayers = Math.max(0, target.wrapperEncodeDepth - 1);
-            for (int i = 0; i < extraLayers; i++) {
-                apiValue = urlEncodeQueryValue(apiValue);
-            }
-            HttpRequest viaApi = req.withUpdatedParameters(
-                    HttpParameter.parameter(target.wrapperParam, apiValue, HttpParameterType.URL));
-            if (isUrlChanged(req, viaApi)) return viaApi;
-
+            // The original wrapper was URL encoded on the wire. Do not rely on
+            // withUpdatedParameters to encode a JSON value: it can leave raw spaces
+            // and quotes in the request line (HTTP 400). Re-encode the whole modified
+            // JSON wrapper for every encoding layer that was present in the request.
             String encoded = mutated;
             int encodePasses = Math.max(1, target.wrapperEncodeDepth);
             for (int i = 0; i < encodePasses; i++) {
@@ -2151,8 +2143,13 @@ public class BurpExtender implements BurpExtension {
             }
             String updatedQuery = replaceRawFormValue(urlParts[1], target.wrapperParam, encoded);
             if (updatedQuery.equals(urlParts[1])) return req;
-            String newUrl = urlParts[0] + "?" + updatedQuery + urlParts[2];
-            return applyRequestUrl(req, newUrl);
+
+            String path = req.path();
+            int q = path.indexOf('?');
+            String basePath = q >= 0 ? path.substring(0, q) : path;
+            HttpRequest fresh = buildRawHttp11Request(req, basePath + "?" + updatedQuery, req.bodyToString());
+            if (fresh != null && fresh != req) return fresh;
+            return req;
         } catch (Exception ignored) {
             return req;
         }
