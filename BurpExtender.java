@@ -210,7 +210,7 @@ public class BurpExtender implements BurpExtension {
 
         stdout.println("hello xia sql!");
         stdout.println("你好 欢迎使用 瞎注-子夜!");
-        stdout.println("version:2.9.5");
+        stdout.println("version:2.9.6");
         api.extension().setName("xiaSQL-ziye");
         refreshCompiledErrorPatterns();
 
@@ -663,7 +663,6 @@ public class BurpExtender implements BurpExtension {
                 List<LogEntry> quoteEntries = new ArrayList<>();
                 List<LogEntry> numEntries = new ArrayList<>();
                 List<LogEntry> commaEntries = new ArrayList<>();
-                List<LogEntry> parenCloseEntries = new ArrayList<>();
                 List<LogEntry> expEntries = new ArrayList<>();
                 List<LogEntry> divEntries = new ArrayList<>();
                 List<LogEntry> sleepEntries = new ArrayList<>();
@@ -675,7 +674,6 @@ public class BurpExtender implements BurpExtension {
                 boolean stopAfterCurrentRule = false;
                 boolean numVuln = false;
                 boolean commaVuln = false;
-                boolean parenCloseVuln = false;
                 boolean dmOrderbyVuln = false;
                 boolean db2OrderbyVuln = false;
                 boolean fuzzyVuln = false;
@@ -1133,80 +1131,6 @@ public class BurpExtender implements BurpExtension {
                         stopAfterCurrentRule = true;
                     }
 
-                    // 括号闭合布尔注入：
-                    // value') and 1=1--  返回接近原始响应，value') and 1=2--  明显偏离原始响应。
-                    if (!stopAfterCurrentRule) {
-                        String baseBody = resp.bodyToString();
-                        String[][] candidates = {
-                                {"') and 1=1-- ", "') and 1=2-- "}
-                        };
-                        for (String[] pair : candidates) {
-                            String trueValue = value + pair[0];
-                            HttpRequest trueReq = buildMutatedRequest(req, target, trueValue);
-                            long tTrue = System.currentTimeMillis();
-                            HttpRequestResponse trueResult = sendRequestWithInterval(trueReq);
-                            long costTrue = System.currentTimeMillis() - tTrue;
-                            sentRequests++;
-                            if (costTrue > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
-                            HttpResponse trueResp = trueResult.response();
-                            boolean trueOk = (trueResp != null && trueResp.statusCode() >= 200 && trueResp.statusCode() < 300);
-                            if (trueOk && costTrue < quickBaselineCost) quickBaselineCost = costTrue;
-
-                            int codeTrue = trueOk ? trueResp.statusCode() : 0;
-                            HttpRequestResponse trueDisplay = buildDisplayMessage(trueReq, trueResult);
-                            LogEntry trueEntry = addDetailEntry(new LogEntry(count.get(), toolFlag, trueDisplay,
-                                    trueReq.url().toString(),
-                                    key, trueValue, "", requestMd5, (int) costTrue, "end", codeTrue, false));
-                            paramEntries.add(trueEntry);
-                            parenCloseEntries.add(trueEntry);
-
-                            double simTrue = 0.0;
-                            boolean trueHit = false;
-                            if (trueOk) {
-                                simTrue = jaccardSimilarity(baseBody, trueResp.bodyToString());
-                                trueHit = simTrue > 0.90;
-                            }
-                            appendLog(String.format("  括号闭合测试 [%s] payload=%s sim(base,payload)=%.4f result=%s",
-                                    key, trueValue, simTrue, trueHit));
-                            if (!trueHit) continue;
-
-                            String falseValue = value + pair[1];
-                            HttpRequest falseReq = buildMutatedRequest(req, target, falseValue);
-                            long tFalse = System.currentTimeMillis();
-                            HttpRequestResponse falseResult = sendRequestWithInterval(falseReq);
-                            long costFalse = System.currentTimeMillis() - tFalse;
-                            sentRequests++;
-                            if (costFalse > SINGLE_REQUEST_SLOW_MS) slowDetected = true;
-                            HttpResponse falseResp = falseResult.response();
-                            boolean falseOk = (falseResp != null && falseResp.statusCode() >= 200 && falseResp.statusCode() < 300);
-                            if (falseOk && costFalse < quickBaselineCost) quickBaselineCost = costFalse;
-
-                            int codeFalse = falseOk ? falseResp.statusCode() : 0;
-                            HttpRequestResponse falseDisplay = buildDisplayMessage(falseReq, falseResult);
-                            LogEntry falseEntry = addDetailEntry(new LogEntry(count.get(), toolFlag, falseDisplay,
-                                    falseReq.url().toString(),
-                                    key, falseValue, "", requestMd5, (int) costFalse, "end", codeFalse, false));
-                            paramEntries.add(falseEntry);
-                            parenCloseEntries.add(falseEntry);
-
-                            double simFalse = 0.0;
-                            boolean falseHit = false;
-                            if (falseOk) {
-                                simFalse = jaccardSimilarity(baseBody, falseResp.bodyToString());
-                                falseHit = simFalse < 0.90;
-                            }
-                            appendLog(String.format("  括号闭合测试 [%s] payload=%s sim(base,payload)=%.4f result=%s",
-                                    key, falseValue, simFalse, falseHit));
-                            if (falseHit) {
-                                parenCloseVuln = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (parenCloseVuln) {
-                        stopAfterCurrentRule = true;
-                    }
-
                     expVuln = false;
                     divVuln = false;
                     sleepVuln = false;
@@ -1638,7 +1562,7 @@ public class BurpExtender implements BurpExtension {
                 }
 
                 // ── 汇总当前参数结论 ────────────────────────────
-                boolean paramVuln = quoteVuln || numVuln || commaVuln || dmOrderbyVuln || db2OrderbyVuln || parenCloseVuln || fuzzyVuln || backtickVuln || expVuln || divVuln || sleepVuln || errorVuln || diyVuln;
+                boolean paramVuln = quoteVuln || numVuln || commaVuln || dmOrderbyVuln || db2OrderbyVuln || fuzzyVuln || backtickVuln || expVuln || divVuln || sleepVuln || errorVuln || diyVuln;
                 List<String> triggeredSigns = new ArrayList<>();
                 if (quoteVuln) {
                     triggeredSigns.add("✔ 单引号拼接注入");
@@ -1660,10 +1584,6 @@ public class BurpExtender implements BurpExtension {
                 if (db2OrderbyVuln) {
                     triggeredSigns.add("✔ db2_orderby注入");
                     appendLog("【db2_orderby注入】参数:" + key + " 触发 DB2 ORDER BY CASE json(a) Jaccard 规则");
-                }
-                if (parenCloseVuln) {
-                    triggeredSigns.add("✔ 括号闭合注入");
-                    appendLog("【括号闭合注入】参数:" + key + " 触发 value') and 1=1/1=2 布尔 Jaccard 规则");
                 }
                 if (fuzzyVuln) {
                     triggeredSigns.add("✔ 模糊查询注入");
@@ -1702,7 +1622,6 @@ public class BurpExtender implements BurpExtension {
                     if (commaVuln) markEntries(commaEntries, "✔ limit注入");
                     if (dmOrderbyVuln) markEntries(commaEntries, "✔ dm_orderby注入");
                     if (db2OrderbyVuln) markEntries(commaEntries, "✔ db2_orderby注入");
-                    if (parenCloseVuln) markEntries(parenCloseEntries, "✔ 括号闭合注入");
                     if (fuzzyVuln) markEntries(fuzzyEntries, "✔ 模糊查询注入");
                     if (backtickVuln) markEntries(backtickEntries, "✔ 反引号注入");
                     if (expVuln) markEntries(expEntries, "✔ 表达式注入(exp)");
